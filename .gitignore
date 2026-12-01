@@ -1,0 +1,23 @@
+# Build output (rebuild with build.ps1)
+*.exe
+*.dll
+*.pdb
+dist/
+build/
+
+# Personal data: your own workflows, settings and logs
+workflows.json
+settings.json
+error.log
+tasks.txt
+state.txt
+*.bak
+
+# Secrets
+.env
+*.key
+*.pem
+
+# OS junk
+Thumbs.db
+desktop.ini
