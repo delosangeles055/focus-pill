@@ -10,7 +10,16 @@ The look is a nod to the glassy, sky-and-bubbles "Frutiger Aero" style of mid-20
 
 - **Current-step pill:** always on top at the top-center of the screen. It shows the step number (for example `3/8`), the step title and a thin progress bar.
   - **Click** the pill to go to the next step.
+  - **Middle-click** goes back one step. The mouse's side buttons work too (back and forward).
   - **Drag** it to move it. "Snap back to top-center" in the right-click menu puts it back.
+  - **Stays on top:** if another window or a full-screen app pushes it behind, it comes back to the front, including after alt-tab. It also returns to the screen if a monitor is unplugged.
+  - **Never takes focus:** clicking, dragging or scrolling the pill (or a small pill) leaves the keyboard with the app you're in, so a game or full-screen app keeps running. Only the launcher and the colour picker take focus.
+- **Steps at the same time:**
+  - **Together groups:** in the editor, select steps and click **Together**, or tick **With above** on a step. When you reach the group, the big pill shows one step and the others appear as small pills under it. Click each one to tick it off. The workflow moves on once all of them are done.
+  - **Pin any step:** right-click the pill, then **Pin a step alongside**. The step stays on screen as a small pill until you tick it, and the normal order skips it.
+  - **Detach:** drag a small pill away to park it anywhere, or right-click it and choose **Detach**. It remembers that spot next time. **Dock back under the pill** returns it.
+  - **Hide or show:** the `+2` badge on the big pill hides or shows all the small pills at once.
+- **Total time:** when a workflow is finished, the pill shows how long it took, and the launcher shows it too. While you work, hovering shows the time so far.
 - **Hover for details:** a small glass card under the pill shows that step's notes and what comes next.
 - **Launcher with history:** every workflow you've made is listed with its progress, newest first. From the list you can:
   - Start, Resume or Start again
@@ -29,7 +38,7 @@ The look is a nod to the glassy, sky-and-bubbles "Frutiger Aero" style of mid-20
   - mouse wheel over the pill
   - the corner grip
   - the right-click Size menu
-- **Colours:** Aqua, Leaf, Sunshine, Bubblegum, Grape, Graphite, or any custom colour. The text switches between light and dark to stay readable.
+- **Colours:** Aqua, Leaf, Sunshine, Bubblegum, Grape, Graphite, or any custom colour. The text switches between light and dark to stay readable, or you can pick your own text colour in the right-click menu or with **Text color...** in the launcher.
 - **Animations:** a little pop when the step changes, and a slow soft shine that sweeps across the pill.
 - **Right-click menu:**
   - back one step, skip, restart
@@ -79,7 +88,7 @@ Check `snapshots\*.png` and make sure there's no `error.log` next to the script.
 | File | What it is |
 |---|---|
 | `focus.ps1` | The whole app: WPF windows (XAML), themes, launcher, editor, pill, saving |
-| `src/Focus.cs` | Source for `Focus.exe`, a small host that runs `focus.ps1` in its own process |
+| `src/Focus.cs` | Source for `Focus.exe`, a small host that runs `focus.ps1` in its own process. It also holds the stay-on-top helper, so it isn't compiled on every launch |
 | `build.ps1` | Builds `Focus.exe` from `src/Focus.cs` |
 | `focus.ico` | App icon (glossy aqua orb with a check mark) |
 | `tools/make_icon.ps1` | Draws the icon with WPF and writes `focus.ico` |
@@ -94,10 +103,13 @@ Check `snapshots\*.png` and make sure there's no `error.log` next to the script.
 - **No sync:** data is stored next to the app, so it isn't synced between PCs.
 - **Unsigned exe:** `Focus.exe` isn't signed. SmartScreen may warn the first time you run a build you downloaded.
 - **One clock per step:** each step can belong to only one timer or stopwatch, so ranges can't overlap.
+- **Total time counts while Focus is running:** time while the app is closed or the PC is asleep isn't counted.
+- **Timers in a together group:** a timer follows the step on the big pill, so put it on the whole group (for example `3-5`).
 - **Ranges use step positions:** a range like `1-4` means positions in the list. If you reorder or delete steps, check the timers in the editor.
 - **CPU while animating:** Windows draws transparent windows on the CPU.
   - **Pill:** about 0.5% of one core most of the time, and about 7% during the 6.7-second shine sweep every 20 seconds or the 8-second overtime pulse.
-  - **Launcher:** its floating bubbles cost about 30% of one core while it's open. They pause when it's minimized or hidden.
+  - **Launcher:** its floating bubbles cost about 30% of one core while it's open. They pause when it's minimized or hidden, and while you drag it, so it keeps up with the mouse.
+- **Pill menus are mostly mouse-only:** since the pill never takes focus, its right-click menu can't be used with the arrow keys. Click outside it or press Esc to close it (the Esc also reaches the app you're in).
 - **Click-through glow:** fully transparent parts of the window, like the space around the pill, let clicks pass through. The soft glow and shadow areas don't.
 
 ## Credits

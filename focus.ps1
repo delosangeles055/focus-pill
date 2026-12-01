@@ -65,17 +65,19 @@ function Get-Theme([string]$name) {
         $t = ConvertTo-Color $Themes[$name][0]; $b = ConvertTo-Color $Themes[$name][1]
     }
     $lum  = (0.2126 * $b.R + 0.7152 * $b.G + 0.0722 * $b.B) / 255
-    $dark = $lum -gt 0.6
-    $text = if ($dark) { ConvertTo-Color '#FF1B2B3A' } else { [System.Windows.Media.Colors]::White }
+    $text = if ($lum -gt 0.6) { ConvertTo-Color '#FF1B2B3A' } else { [System.Windows.Media.Colors]::White }
+    if ($script:settings.textColor) { try { $text = ConvertTo-Color $script:settings.textColor } catch {} }
+    # Dark = the text is dark (so its soft shadow should be light)
+    $dark = ((0.2126 * $text.R + 0.7152 * $text.G + 0.0722 * $text.B) / 255) -lt 0.5
     @{ Top = $t; Bottom = $b; Text = $text; Dark = $dark }
 }
 
 # ---------- settings + data ----------
-$script:settings = [pscustomobject]@{ theme = 'Aqua'; custom = $null; scale = 1.0; activeId = $null }
+$script:settings = [pscustomobject]@{ theme = 'Aqua'; custom = $null; scale = 1.0; activeId = $null; textColor = $null }
 if (Test-Path $settingsFile) {
     try {
         $s = Get-Content $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($p in 'theme', 'custom', 'scale', 'activeId') { if ($s.PSObject.Properties[$p]) { $script:settings.$p = $s.$p } }
+        foreach ($p in 'theme', 'custom', 'scale', 'activeId', 'textColor') { if ($s.PSObject.Properties[$p]) { $script:settings.$p = $s.$p } }
     } catch {}
 }
 function Write-FileAtomic([string]$path, [string]$text) {
@@ -91,10 +93,61 @@ function Write-FileAtomic([string]$path, [string]$text) {
 function Save-Settings { Write-FileAtomic $settingsFile ($script:settings | ConvertTo-Json) }
 
 $script:workflows = New-Object System.Collections.ArrayList
-function New-Step($title, $details) { [pscustomobject]@{ title = [string]$title; details = [string]$details } }
+# together = runs at the same time as the step above.  pos = "x,y" when this step's small pill is detached.
+function New-Step($title, $details, $together, $pos) {
+    [pscustomobject]@{ title = [string]$title; details = [string]$details; together = ($together -eq $true); pos = [string]$pos }
+}
+# current = start of the step (or together-group) in progress.  ticked = steps ticked off out of order
+# (inside a group, or pinned ones).  pinned = steps shown on the side right now, outside the normal order.
 function New-Workflow($name, $steps) {
     [pscustomobject]@{ id = [guid]::NewGuid().ToString(); name = [string]$name; steps = @($steps)
-                       created = (Get-Date).ToString('o'); lastRun = $null; current = 0; done = $false; timers = @() }
+                       created = (Get-Date).ToString('o'); lastRun = $null; current = 0; done = $false; timers = @()
+                       ticked = @(); pinned = @(); hideExtras = $false; runSeconds = 0.0; startedAt = $null; finishedAt = $null }
+}
+function Set-Default($o, [string]$name, $value) { if (-not $o.PSObject.Properties[$name]) { $o | Add-Member -NotePropertyName $name -NotePropertyValue $value } }
+function ConvertTo-IntList($list) { @($list) | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ } }
+function Get-Group($wf, [int]$i) {
+    # the together-group holding step i, as @(first, last)
+    $st = @($wf.steps); $a = $i; $b = $i
+    while ($a -gt 0 -and $st[$a].together) { $a-- }
+    while ($b + 1 -lt $st.Count -and $st[$b + 1].together) { $b++ }
+    @($a, $b)
+}
+function Get-View($wf) {
+    # works out what is on screen now, without changing anything:
+    #   main = step on the big pill (-1 if only pinned steps are left), extras = small pills
+    # plain loops and sets, no pipelines: this runs every second while a timer is on screen
+    $n = @($wf.steps).Count
+    $pinSet = [System.Collections.Generic.SortedSet[int]]::new()
+    foreach ($x in @($wf.pinned)) { if ($null -ne $x) { $k = [int]$x; if ($k -ge 0 -and $k -lt $n) { [void]$pinSet.Add($k) } } }
+    $tickList = [System.Collections.Generic.List[int]]::new()
+    foreach ($x in @($wf.ticked)) { if ($null -ne $x) { $tickList.Add([int]$x) } }
+    $tickSet = [System.Collections.Generic.HashSet[int]]::new($tickList)
+    $cur = [math]::Max(0, [math]::Min([int]$wf.current, $n))
+    if ($cur -lt $n) { $cur = (Get-Group $wf $cur)[0] }
+    $main = -1; $open = [System.Collections.Generic.List[int]]::new()
+    while ($cur -lt $n) {
+        $g = Get-Group $wf $cur
+        $open.Clear()
+        for ($k = $g[0]; $k -le $g[1]; $k++) { if (-not $tickSet.Contains($k) -and -not $pinSet.Contains($k)) { $open.Add($k) } }
+        if ($open.Count) { $main = $open[0]; break }
+        $cur = $g[1] + 1
+    }
+    $extraSet = [System.Collections.Generic.SortedSet[int]]::new($pinSet)
+    for ($k = 1; $k -lt $open.Count; $k++) { [void]$extraSet.Add($open[$k]) }
+    $doneCount = 0
+    for ($k = 0; $k -lt $n; $k++) { if (-not $pinSet.Contains($k) -and ($k -lt $cur -or $tickSet.Contains($k))) { $doneCount++ } }
+    $tickedOut = [System.Collections.Generic.List[int]]::new()
+    foreach ($k in $tickList) { if ($k -ge $cur -and $k -lt $n) { $tickedOut.Add($k) } }
+    @{ n = $n; cur = $cur; main = $main; extras = [int[]]@($extraSet); doneCount = $doneCount
+       done = ($main -lt 0 -and $pinSet.Count -eq 0)
+       ticked = [int[]]@($tickedOut); pinned = [int[]]@($pinSet) }
+}
+function Format-Duration([double]$sec) {
+    $s = [int][math]::Round([math]::Max(0, $sec))
+    if ($s -lt 60) { "$s s" }
+    elseif ($s -lt 3600) { '{0} min' -f [int][math]::Round($s / 60) }
+    else { $m = [int][math]::Round($s / 60); '{0} h {1} min' -f [math]::Floor($m / 60), ($m % 60) }
 }
 # A timer covers a range of steps ("all", "3", "1-4"). mode = 'timer' (countdown) or 'stopwatch'.
 function New-Timer($steps, $mode, $minutes, $id) {
@@ -119,9 +172,10 @@ function Format-Range([string]$spec, [int]$n) {
     if ($a -le 1 -and $b -ge $n) { 'the whole workflow' } elseif ($a -eq $b) { "step $a" } else { "steps $a-$b" }
 }
 function Get-StepTimer($wf) {
-    # the timer whose range holds the current step (or $null)
+    # the timer whose range holds the step on the big pill (or $null)
     if (-not $wf -or $wf.done) { return $null }
-    $n = @($wf.steps).Count; $cur = [int]$wf.current + 1
+    $v = Get-View $wf; if ($v.main -lt 0) { return $null }
+    $n = $v.n; $cur = $v.main + 1
     foreach ($t in @($wf.timers)) {
         if (-not $t) { continue }
         $r = Get-Range $t.steps $n
@@ -143,7 +197,12 @@ function Read-Data {
         if ($raw -and $raw.Trim()) {
             (ConvertFrom-Json $raw) | ForEach-Object {
                 $wf = $_
-                $wf.steps = @(@($wf.steps) | Where-Object { $_ } | ForEach-Object { New-Step $_.title $_.details })
+                $wf.steps = @(@($wf.steps) | Where-Object { $_ } | ForEach-Object { New-Step $_.title $_.details $_.together $_.pos })
+                if ($wf.steps.Count) { $wf.steps[0].together = $false }
+                Set-Default $wf 'ticked' @(); Set-Default $wf 'pinned' @(); Set-Default $wf 'hideExtras' $false
+                Set-Default $wf 'runSeconds' 0.0; Set-Default $wf 'startedAt' $null; Set-Default $wf 'finishedAt' $null
+                $wf.ticked = @(ConvertTo-IntList $wf.ticked); $wf.pinned = @(ConvertTo-IntList $wf.pinned)
+                $wf.hideExtras = [bool]$wf.hideExtras; $wf.runSeconds = [double]$wf.runSeconds
                 $tl = @()
                 if ($wf.PSObject.Properties['timers']) {
                     $tl = @(@($wf.timers) | Where-Object { $_ } | ForEach-Object {
@@ -410,6 +469,7 @@ $launcherXaml = @'
               <DockPanel>
                 <TextBlock Text="Pill color" Foreground="#FF0B3A5C" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"/>
                 <Button Name="CustomBtn" DockPanel.Dock="Right" Style="{StaticResource Glass}" Content="Custom color..."/>
+                <Button Name="TextColorBtn" DockPanel.Dock="Right" Style="{StaticResource Glass}" Content="Text color..." Margin="0,0,6,0"/>
                 <StackPanel Name="Swatches" Orientation="Horizontal" VerticalAlignment="Center"/>
               </DockPanel>
             </Border>
@@ -432,6 +492,8 @@ $launcherXaml = @'
               <TextBlock DockPanel.Dock="Left" Text="Steps" Foreground="#FF0B3A5C" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Bottom" Margin="2,0,0,2"/>
               <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button Name="PasteBtn" Style="{StaticResource Glass}" Content="Paste list" ToolTip="One step per line. Use  Step | details  to add details."/>
+                <Button Name="TogetherBtn" Style="{StaticResource Glass}" Content="Together" Margin="6,0,0,0"
+                        ToolTip="Make the selected steps run at the same time (click again to split them)"/>
                 <Button Name="UpBtn" Style="{StaticResource Glass}" Content="&#x25B2;" Margin="6,0,0,0" ToolTip="Move selected step up"/>
                 <Button Name="DownBtn" Style="{StaticResource Glass}" Content="&#x25BC;" Margin="6,0,0,0" ToolTip="Move selected step down"/>
                 <Button Name="RemoveBtn" Style="{StaticResource GlassDanger}" Content="Remove" Margin="6,0,0,0" ToolTip="Remove selected steps"/>
@@ -477,6 +539,14 @@ $launcherXaml = @'
                       <Style TargetType="TextBox"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="AcceptsReturn" Value="True"/></Style>
                     </DataGridTextColumn.EditingElementStyle>
                   </DataGridTextColumn>
+                  <DataGridTemplateColumn Header="With above" Width="92" MinWidth="92">
+                    <DataGridTemplateColumn.CellTemplate>
+                      <DataTemplate>
+                        <CheckBox IsChecked="{Binding Together, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                  Margin="0,5" ToolTip="Runs at the same time as the step above"/>
+                      </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                  </DataGridTemplateColumn>
                 </DataGrid.Columns>
               </DataGrid>
             </Border>
@@ -515,7 +585,8 @@ $launcherXaml = @'
 $launcher = [Windows.Markup.XamlReader]::Parse($launcherXaml)
 foreach ($n in 'TitleBar','MinBtn','CloseBtn','Heading','SubHeading','HomeView','EditView','NewBtn','List','Empty',
                'Swatches','CustomBtn','NameBox','PasteBtn','UpBtn','DownBtn','RemoveBtn','StepsGrid','CancelBtn',
-               'SaveBtn','SaveStartBtn','Bubbles','Inner','AddTimerBtn','AddWatchBtn','TimersEmpty','TimerRows') {
+               'SaveBtn','SaveStartBtn','Bubbles','Inner','AddTimerBtn','AddWatchBtn','TimersEmpty','TimerRows',
+               'TogetherBtn','TextColorBtn') {
     Set-Variable -Name ('L_' + $n) -Value $launcher.FindName($n) -Scope Script
 }
 
@@ -565,6 +636,8 @@ $launcher.Add_StateChanged({ Update-Bubbles })
 $stepsTable = New-Object System.Data.DataTable
 [void]$stepsTable.Columns.Add('Step', [string])
 [void]$stepsTable.Columns.Add('Details', [string])
+$stepsTable.Columns.Add('Together', [bool]).DefaultValue = $false
+$stepsTable.Columns.Add('Pos', [string]).DefaultValue = ''   # not shown: keeps a detached pill's spot
 $L_StepsGrid.ItemsSource = $stepsTable.DefaultView
 $script:editingId = $null
 
@@ -675,7 +748,8 @@ function Update-List {
     $L_Empty.Visibility = if ($sorted.Count) { 'Collapsed' } else { 'Visible' }
     foreach ($wf in $sorted) {
         $steps = @($wf.steps); $n = $steps.Count
-        $i = [math]::Min([int]$wf.current, $n); $finished = [bool]$wf.done -and $n -gt 0
+        $v = Get-View $wf
+        $i = $v.main; $finished = [bool]$wf.done -and $n -gt 0
 
         $card = New-Object System.Windows.Controls.Border
         $card.CornerRadius = New-Object System.Windows.CornerRadius(14)
@@ -694,24 +768,31 @@ function Update-List {
 
         $left = New-Object System.Windows.Controls.StackPanel
         [void]$left.Children.Add((New-Tb $wf.name 16 '#FF0B3A5C' 'SemiBold'))
-        if ($finished) { $status = "Finished $check" + $dot + "$n steps" + $dot + (Format-When $wf.lastRun) }
-        elseif ($wf.lastRun) { $status = "Step $($i + 1) of $n" + $dot + 'last worked on ' + (Format-When $wf.lastRun) }
+        if ($finished) {
+            $status = "Finished $check" + $dot + "$n steps"
+            if ([double]$wf.runSeconds -ge 1) { $status += $dot + 'took ' + (Format-Duration (Get-RunSeconds $wf)) }
+            $status += $dot + (Format-When $wf.lastRun)
+        }
+        elseif ($wf.lastRun -and $i -ge 0) { $status = "Step $($i + 1) of $n" + $dot + 'last worked on ' + (Format-When $wf.lastRun) }
+        elseif ($wf.lastRun) { $status = "$($v.extras.Count) pinned left" + $dot + 'last worked on ' + (Format-When $wf.lastRun) }
         else { $status = "$n steps" + $dot + 'not started yet' }
         $tc = @($wf.timers | Where-Object { $_ }).Count
         if ($tc) { $status += $dot + $(if ($tc -eq 1) { '1 timer' } else { "$tc timers" }) }
         $st = New-Tb $status 12 '#FF2E5A7C'; $st.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
         [void]$left.Children.Add($st)
-        if (-not $finished -and $wf.lastRun -and $i -lt $n) {
-            $now = New-Tb ('Now: ' + $steps[$i].title) 12 '#FF0B72C8' 'SemiBold'
+        if (-not $finished -and $wf.lastRun -and $i -ge 0) {
+            $nowTxt = 'Now: ' + $steps[$i].title
+            if ($v.extras.Count) { $nowTxt += "  (+$($v.extras.Count) alongside)" }
+            $now = New-Tb $nowTxt 12 '#FF0B72C8' 'SemiBold'
             $now.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
             [void]$left.Children.Add($now)
         }
-        [void]$left.Children.Add((New-ProgressBar $i $n $finished))
+        [void]$left.Children.Add((New-ProgressBar $v.doneCount $n $finished))
         [void]$g.Children.Add($left)
 
         $right = New-Object System.Windows.Controls.StackPanel
         $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
-        $primary = if ($finished) { 'Start again' } elseif ($wf.lastRun -and $i -gt 0) { 'Resume' } else { 'Start' }
+        $primary = if ($finished) { 'Start again' } elseif ($wf.lastRun -and $v.doneCount -gt 0) { 'Resume' } else { 'Start' }
         [void]$right.Children.Add((New-Btn $primary 'Aero' $wf.id { Start-Workflow $this.Tag }))
         [void]$right.Children.Add((New-Btn 'Edit' 'Glass' $wf.id { Show-Editor $this.Tag }))
         [void]$right.Children.Add((New-Btn 'Copy' 'Glass' $wf.id { Copy-Workflow $this.Tag }))
@@ -769,7 +850,11 @@ function Show-Editor($id) {
     if ($id) {
         $wf = Find-Workflow $id
         $L_NameBox.Text = $wf.name
-        foreach ($s in @($wf.steps)) { $r = $stepsTable.NewRow(); $r['Step'] = $s.title; $r['Details'] = $s.details; $stepsTable.Rows.Add($r) }
+        foreach ($s in @($wf.steps)) {
+            $r = $stepsTable.NewRow(); $r['Step'] = $s.title; $r['Details'] = $s.details
+            $r['Together'] = [bool]$s.together; $r['Pos'] = [string]$s.pos
+            $stepsTable.Rows.Add($r)
+        }
         foreach ($t in @($wf.timers)) { if ($t) { [void](Add-TimerRow $t.steps $t.mode $t.minutes $t.id) } }
         $L_Heading.Text = 'Edit workflow'
     } else {
@@ -824,8 +909,9 @@ function Save-Editor([switch]$Start) {
     $steps = @(foreach ($r in $stepsTable.Rows) {
         if ($r.RowState -eq 'Deleted') { continue }
         $t = ([string]$r['Step']).Trim()
-        if ($t) { New-Step $t (([string]$r['Details']).Trim()) }
+        if ($t) { New-Step $t (([string]$r['Details']).Trim()) ($r['Together'] -eq $true) ([string]$r['Pos']) }
     })
+    if ($steps.Count) { $steps[0].together = $false }
     if (-not $steps.Count) {
         [void][System.Windows.MessageBox]::Show('Add at least one step first.', 'Focus')
         return
@@ -840,7 +926,14 @@ function Save-Editor([switch]$Start) {
         if ($script:settings.activeId -eq $wf.id) { Stop-Clock }
         $wf.name = $name; $wf.steps = $steps; $wf.timers = @($timers)
         if ([int]$wf.current -gt $steps.Count) { $wf.current = $steps.Count }
-        $wf.done = ([int]$wf.current -ge $steps.Count)
+        $wf.ticked = @(@($wf.ticked) | Where-Object { $_ -lt $steps.Count })
+        $wf.pinned = @(@($wf.pinned) | Where-Object { $_ -lt $steps.Count })
+        $wasDone = [bool]$wf.done
+        $wf.done = (Get-View $wf).done
+        if ($wf.done -and -not $wasDone) {   # the edit finished it (e.g. the open steps were deleted)
+            $wf.finishedAt = (Get-Date).ToString('o')
+            if ($script:runWf -and $script:runWf.id -eq $wf.id) { Stop-Run }
+        } elseif (-not $wf.done) { $wf.finishedAt = $null }
     } else {
         $wf = New-Workflow $name $steps
         $wf.timers = @($timers)
@@ -850,7 +943,7 @@ function Save-Editor([switch]$Start) {
     if ($Start) { Start-Workflow $wf.id; Show-Home }
     else {
         Show-Home
-        if ($script:settings.activeId -eq $wf.id -and $pillWin.IsVisible) { Set-PillTheme; Update-Pill }
+        if ($script:settings.activeId -eq $wf.id -and $pillWin.IsVisible) { Clear-Detached; Set-PillTheme; Update-Pill }
     }
 }
 function Move-StepRow([int]$delta) {
@@ -859,8 +952,22 @@ function Move-StepRow([int]$delta) {
     $idx = $L_StepsGrid.SelectedIndex; $j = $idx + $delta
     if ($idx -lt 0 -or $idx -ge $v.Count -or $j -lt 0 -or $j -ge $v.Count) { return }
     $a = $v[$idx].Row; $b = $v[$j].Row
-    foreach ($c in 'Step', 'Details') { $tmp = $a[$c]; $a[$c] = $b[$c]; $b[$c] = $tmp }
+    foreach ($c in 'Step', 'Details', 'Together', 'Pos') { $tmp = $a[$c]; $a[$c] = $b[$c]; $b[$c] = $tmp }
     $L_StepsGrid.SelectedIndex = $j
+}
+function Switch-Together {
+    # selected steps 3..5 -> 4 and 5 run "with above"; if they already do, split them again
+    [void]$L_StepsGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
+    $idx = @(foreach ($it in $L_StepsGrid.SelectedItems) { if ($it -is [System.Data.DataRowView]) { $L_StepsGrid.Items.IndexOf($it) } }) | Sort-Object
+    $idx = @($idx)
+    if ($idx.Count -lt 2 -or ($idx[-1] - $idx[0] + 1) -ne $idx.Count) {
+        [void][System.Windows.MessageBox]::Show('Select two or more steps next to each other (click the first, then Shift-click the last), then click Together. They will show at the same time, and the workflow moves on once all of them are ticked off.', 'Focus')
+        return
+    }
+    $v = $stepsTable.DefaultView
+    $range = ($idx[0] + 1)..$idx[-1]
+    $all = $true; foreach ($k in $range) { if ($v[$k].Row['Together'] -ne $true) { $all = $false } }
+    foreach ($k in $range) { $v[$k].Row['Together'] = -not $all }
 }
 function Remove-SelectedSteps {
     [void]$L_StepsGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
@@ -881,7 +988,7 @@ function Add-PastedSteps {
 }
 function Copy-Workflow($id) {
     $wf = Find-Workflow $id
-    $copy = New-Workflow ($wf.name + ' (copy)') (@($wf.steps) | ForEach-Object { New-Step $_.title $_.details })
+    $copy = New-Workflow ($wf.name + ' (copy)') (@($wf.steps) | ForEach-Object { New-Step $_.title $_.details $_.together $_.pos })
     $copy.timers = @(@($wf.timers) | Where-Object { $_ } | ForEach-Object { New-Timer $_.steps $_.mode $_.minutes $null })
     [void]$script:workflows.Add($copy)
     Save-Data; Update-List
@@ -891,14 +998,17 @@ function Remove-Workflow($id) {
     $ans = [System.Windows.MessageBox]::Show("Delete `"$($wf.name)`"? This can't be undone.", 'Focus', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     for ($k = 0; $k -lt $script:workflows.Count; $k++) { if ($script:workflows[$k].id -eq $id) { $script:workflows.RemoveAt($k); break } }
-    if ($script:settings.activeId -eq $id) { Stop-Clock; $script:settings.activeId = $null; Save-Settings; $pillWin.Hide(); $clockTick.Stop() }
+    if ($script:settings.activeId -eq $id) {
+        Stop-Clock; Stop-Run; $script:settings.activeId = $null; Save-Settings; $pillWin.Hide(); $clockTick.Stop(); Clear-Detached
+    }
     Save-Data; Update-List
 }
 function Start-Workflow($id) {
     $wf = Find-Workflow $id
     if (-not $wf) { return }
-    Stop-Clock
-    if ($wf.done -or [int]$wf.current -ge @($wf.steps).Count) { $wf.current = 0; $wf.done = $false; Reset-Timers $wf }
+    Stop-Clock; Stop-Run
+    if ($wf.done -or (Get-View $wf).done) { Reset-Run $wf }
+    if (-not $wf.startedAt) { $wf.startedAt = (Get-Date).ToString('o') }
     $wf.lastRun = (Get-Date).ToString('o')
     $script:settings.activeId = $id
     Save-Settings; Save-Data
@@ -907,24 +1017,67 @@ function Start-Workflow($id) {
 }
 function Set-ThemeName($nm) {
     $script:settings.theme = $nm
-    Save-Settings; Update-Swatches; Set-PillTheme
+    Save-Settings; Update-Swatches; Set-PillTheme; Update-Extras
+}
+function Show-ColorDialog($cd) {
+    # Owned by the window it was opened from, so it always shows above it, even above the always-on-top pill
+    # (the pill never becomes the active window, so Windows wouldn't pick it as the owner by itself).
+    $from = $(if ($launcher.IsVisible -and $launcher.IsActive) { $launcher } elseif ($pillWin.IsVisible) { $pillWin } else { $launcher })
+    $own = New-Object System.Windows.Forms.NativeWindow
+    Set-TopPause $true   # and keep the pill from jumping over it
+    try {
+        $h = Get-Hwnd $from; if ($h -ne [IntPtr]::Zero) { $own.AssignHandle($h) }
+        $cd.ShowDialog($own) -eq [System.Windows.Forms.DialogResult]::OK
+    } finally { $own.ReleaseHandle(); Set-TopPause $false }
+}
+function Set-TextColor($hex) {
+    if ($hex -eq 'pick') {
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.FullOpen = $true
+        if ($script:settings.textColor) { $c = ConvertTo-Color $script:settings.textColor; $cd.Color = [System.Drawing.Color]::FromArgb($c.R, $c.G, $c.B) }
+        if (-not (Show-ColorDialog $cd)) { return }
+        $hex = '#{0:X2}{1:X2}{2:X2}' -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+    }
+    $script:settings.textColor = $(if ($hex) { $hex } else { $null })
+    Save-Settings; Set-PillTheme; Update-Extras
+}
+$TextColors = [ordered]@{ 'Automatic' = ''; 'White' = '#FFFFFF'; 'Black' = '#141A20'; 'Navy' = '#0B2A4A' }
+function Add-TextColorItems($parent) {
+    foreach ($nm in $TextColors.Keys) { [void](Add-Mi $parent $nm { Set-TextColor $this.Tag } $TextColors[$nm]) }
+    [void](Add-Mi $parent 'Custom text color...' { Set-TextColor 'pick' } 'pick')
+}
+function Update-TextColorChecks($parent) {
+    $cur = [string]$script:settings.textColor
+    $known = @($TextColors.Values) -contains $cur
+    foreach ($mi in $parent.Items) { $mi.IsChecked = $(if ($mi.Tag -eq 'pick') { -not $known } else { $mi.Tag -eq $cur }) }
 }
 function Select-CustomColor {
     $cd = New-Object System.Windows.Forms.ColorDialog
     $cd.FullOpen = $true
     if ($script:settings.custom) { $c = ConvertTo-Color $script:settings.custom; $cd.Color = [System.Drawing.Color]::FromArgb($c.R, $c.G, $c.B) }
-    if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    if (Show-ColorDialog $cd) {
         $script:settings.custom = '#{0:X2}{1:X2}{2:X2}' -f $cd.Color.R, $cd.Color.G, $cd.Color.B
         Set-ThemeName 'Custom'
     }
 }
 
-$L_TitleBar.Add_MouseLeftButtonDown({ try { $launcher.DragMove() } catch {} })
+# pause the bubbles while dragging: redrawing them every frame is what made the window trail the mouse
+$L_TitleBar.Add_MouseLeftButtonDown({
+    if ($script:bubblesStarted) { $bubbleSb.Pause($L_Bubbles) }
+    try { $launcher.DragMove() } catch {}
+    Update-Bubbles
+})
 $L_MinBtn.Add_Click({ $launcher.WindowState = 'Minimized' })
 $L_CloseBtn.Add_Click({ $launcher.Close() })
 $L_NewBtn.Add_Click({ Show-Editor $null })
 $L_CustomBtn.Add_Click({ Select-CustomColor })
 $L_PasteBtn.Add_Click({ Add-PastedSteps })
+$L_TogetherBtn.Add_Click({ Switch-Together })
+$L_TextColorBtn.Add_Click({
+    $cm = New-Object System.Windows.Controls.ContextMenu
+    Add-TextColorItems $cm; Update-TextColorChecks $cm
+    $cm.PlacementTarget = $L_TextColorBtn; $cm.Placement = 'Top'; $cm.IsOpen = $true
+})
 $L_UpBtn.Add_Click({ Move-StepRow -1 })
 $L_DownBtn.Add_Click({ Move-StepRow 1 })
 $L_RemoveBtn.Add_Click({ Remove-SelectedSteps })
@@ -940,7 +1093,7 @@ $L_SaveStartBtn.Add_Click({ Save-Editor -Start })
 $pillXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
+        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize" ShowActivated="False"
         SizeToContent="WidthAndHeight" Title="Focus pill" FontFamily="Segoe UI">
   <StackPanel Name="Root" Margin="14,6,14,18">
     <Border Name="Pill" CornerRadius="22" BorderThickness="1.5" RenderTransformOrigin="0.5,0.5" HorizontalAlignment="Center">
@@ -991,6 +1144,10 @@ $pillXaml = @'
                     BorderThickness="1" BorderBrush="#C0FFFFFF" Background="#45FFFFFF">
               <TextBlock Name="Count" FontSize="12" FontWeight="SemiBold"/>
             </Border>
+            <Border Name="Extra" Visibility="Collapsed" CornerRadius="11" Padding="7,1,7,2" Margin="0,0,10,0" VerticalAlignment="Center"
+                    BorderThickness="1" BorderBrush="#C0FFFFFF" Background="#30FFFFFF" Cursor="Hand">
+              <TextBlock Name="ExtraText" FontSize="12" FontWeight="SemiBold"/>
+            </Border>
             <TextBlock Name="Title" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"
                        MaxWidth="760" TextTrimming="CharacterEllipsis"/>
             <Border Name="Clock" Visibility="Collapsed" CornerRadius="11" Padding="7,1,9,2" Margin="12,0,0,0" VerticalAlignment="Center"
@@ -1024,6 +1181,9 @@ $pillXaml = @'
       </Grid>
     </Border>
 
+    <!-- small pills for steps running alongside (together-groups and pinned steps) -->
+    <StackPanel Name="Extras" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+
     <!-- hover card: always takes its space (Hidden, not Collapsed) so the window never resizes on hover -->
     <Border Name="More" Visibility="Hidden" HorizontalAlignment="Center" Margin="0,6,0,0"
             Width="{Binding ActualWidth, ElementName=Pill}" MinWidth="380"
@@ -1039,15 +1199,17 @@ $pillXaml = @'
         <TextBlock Name="Details" FontSize="13" TextWrapping="Wrap" Foreground="#FF0B3A5C"/>
         <TextBlock Name="Next" FontSize="12" Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#FF1A6FB0" FontWeight="SemiBold"/>
         <TextBlock Name="ClockInfo" FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#FF8A5300" Visibility="Collapsed"/>
+        <TextBlock Name="RunInfo" FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#FF2E5A7C" Visibility="Collapsed"/>
         <TextBlock Name="Hint" FontSize="10.5" Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#FF5A7A94"
-                   Text="Click = done   &#183;   Drag = move   &#183;   Scroll = resize   &#183;   Right-click = menu"/>
+                   Text="Click = done   &#183;   Middle-click = back   &#183;   Drag = move   &#183;   Scroll = resize   &#183;   Right-click = menu"/>
       </StackPanel>
     </Border>
   </StackPanel>
 </Window>
 '@
 $pillWin = [Windows.Markup.XamlReader]::Parse($pillXaml)
-foreach ($n in 'Root','Pill','Row','Count','Title','Prog','More','Details','Next','Hint','Grip','Clock','ClockIcon','ClockText','ClockInfo','Shine') {
+foreach ($n in 'Root','Pill','Row','Count','Title','Prog','More','Details','Next','Hint','Grip','Clock','ClockIcon','ClockText','ClockInfo','Shine',
+               'Extra','ExtraText','Extras','RunInfo') {
     Set-Variable -Name ('P_' + $n) -Value $pillWin.FindName($n) -Scope Script
 }
 
@@ -1093,9 +1255,11 @@ function Set-PillTheme {
     $wf = Get-Active
     $name = if ($wf -and $wf.done) { 'Leaf' } else { $script:settings.theme }
     $th = Get-Theme $name
-    $P_Pill.Background = New-Vertical @($th.Top, 0, (Join-Color $th.Top $th.Bottom 0.6), 0.5, $th.Bottom, 1)
+    $script:pillBg = New-Vertical @($th.Top, 0, (Join-Color $th.Top $th.Bottom 0.6), 0.5, $th.Bottom, 1)
+    $P_Pill.Background = $script:pillBg
     $tb = New-Object System.Windows.Media.SolidColorBrush($th.Text)
-    foreach ($el in $P_Title, $P_Count, $P_ClockIcon, $P_ClockText) { $el.Foreground = $tb }
+    foreach ($el in $P_Title, $P_Count, $P_ClockIcon, $P_ClockText, $P_ExtraText) { $el.Foreground = $tb }
+    $script:themeDark = $th.Dark
     $script:themeText = $tb
     $script:clockOver = $null   # re-apply clock colours on next tick
     $P_Grip.Foreground = $tb
@@ -1112,34 +1276,285 @@ function Start-Pop {
 function Update-Pill([switch]$Pop) {
     $wf = Get-Active
     if (-not $wf) { return }
-    $steps = @($wf.steps); $n = $steps.Count; $i = [int]$wf.current
-    if ($i -lt 0) { $i = 0 }; if ($i -gt $n) { $i = $n }
-    $wf.current = $i
+    $steps = @($wf.steps)
+    $v = Get-View $wf; $n = $v.n; $i = $v.main
+    $wf.current = $v.cur; $wf.ticked = @($v.ticked); $wf.pinned = @($v.pinned)
     $wasDone = [bool]$wf.done
-    $wf.done = ($i -ge $n)
+    $wf.done = $v.done
+    if ($wf.done -and -not $wasDone) { $wf.finishedAt = (Get-Date).ToString('o') }
+    Sync-Run
+    $P_Details.FontStyle = 'Normal'; $P_Details.Opacity = 1
     if ($wf.done) {
         $P_Count.Text = $check
         $P_Title.Text = 'All done!'
-        $P_Details.Text = 'You finished "' + $wf.name + '". Nice work.'
-        $P_Details.FontStyle = 'Normal'; $P_Details.Opacity = 1
+        $took = Get-RunSeconds $wf
+        $P_Details.Text = 'You finished "' + $wf.name + '"' + $(if ($took -ge 1) { ' in ' + (Format-Duration $took) } else { '' }) + '. Nice work.'
         $P_Next.Text = 'Click to pick your next workflow, or right-click > Restart this workflow.'
+    } elseif ($i -lt 0) {
+        # the normal steps are finished; only pinned ones are left
+        $P_Count.Text = "$($v.extras.Count) left"
+        $P_Title.Text = 'Pinned steps left'
+        $P_Details.Text = 'Tick off the small pills to finish this workflow.'
+        $P_Next.Text = ''
     } else {
         $P_Count.Text = "$($i + 1)/$n"
         $P_Title.Text = $steps[$i].title
         if ($steps[$i].details) {
-            $P_Details.Text = $steps[$i].details; $P_Details.FontStyle = 'Normal'; $P_Details.Opacity = 1
+            $P_Details.Text = $steps[$i].details
         } else {
             $P_Details.Text = 'No details for this step yet. Right-click > Edit this workflow to add some.'
             $P_Details.FontStyle = 'Italic'; $P_Details.Opacity = 0.7
         }
-        $P_Next.Text = if ($i + 1 -lt $n) { 'Next: ' + $steps[$i + 1].title } else { 'This is the last step!' }
+        $lines = @()
+        if ($v.extras.Count) { $lines += 'Also now: ' + ((@($v.extras) | ForEach-Object { $steps[$_].title }) -join $dot) }
+        $g = Get-Group $wf $v.cur; $nx = -1
+        for ($k = $g[1] + 1; $k -lt $n; $k++) { if ($v.ticked -notcontains $k -and $v.pinned -notcontains $k) { $nx = $k; break } }
+        $lines += $(if ($nx -ge 0) { 'Next: ' + $steps[$nx].title } else { 'This is the last step!' })
+        $P_Next.Text = $lines -join "`n"
     }
-    $P_Prog.ColumnDefinitions[0].Width = New-Object System.Windows.GridLength($i, 'Star')
-    $P_Prog.ColumnDefinitions[1].Width = New-Object System.Windows.GridLength(($n - $i), 'Star')
+    $P_Prog.ColumnDefinitions[0].Width = New-Object System.Windows.GridLength($v.doneCount, 'Star')
+    $P_Prog.ColumnDefinitions[1].Width = New-Object System.Windows.GridLength(($n - $v.doneCount), 'Star')
     if ($wasDone -ne $wf.done) { Set-PillTheme }
+    Update-Extras
     Sync-Clock
     Save-Data
     if ($Pop) { Start-Pop }
+}
+
+# ---------- total time on a workflow ----------
+# Counts while the workflow is active and not finished (and Focus is running). Time the PC spends asleep is left out.
+$script:runWf = $null; $script:runFrom = $null
+function Get-RunSeconds($wf) {
+    $s = [double]$wf.runSeconds
+    if ($script:runWf -and $script:runWf.id -eq $wf.id -and $script:runFrom) { $s += ((Get-Date) - $script:runFrom).TotalSeconds }
+    $s
+}
+function Stop-Run {
+    if ($script:runWf) { $script:runWf.runSeconds = Get-RunSeconds $script:runWf }
+    $script:runWf = $null; $script:runFrom = $null
+}
+function Sync-Run {
+    $wf = Get-Active
+    Stop-Run
+    if ($wf -and -not $wf.done) { $script:runWf = $wf; $script:runFrom = Get-Date }
+}
+function Reset-Run($wf) {
+    $wf.current = 0; $wf.done = $false; $wf.ticked = @(); $wf.pinned = @()
+    Reset-Timers $wf
+    $wf.runSeconds = 0.0; $wf.startedAt = (Get-Date).ToString('o'); $wf.finishedAt = $null
+}
+
+# ---------- steps running alongside: together-groups and pinned steps ----------
+# Docked small pills sit under the big pill. Dragging one out detaches it into its own little window,
+# which remembers its spot (step.pos) for next time.
+$script:detWins = @{}
+$script:miniDrag = $null
+function New-Mini($wf, [int]$i, [bool]$detached) {
+    $steps = @($wf.steps); $st = $steps[$i]
+    $pinned = @($wf.pinned) -contains $i
+    $b = New-Object System.Windows.Controls.Border
+    $b.CornerRadius = New-Object System.Windows.CornerRadius(15)
+    $b.BorderThickness = New-Object System.Windows.Thickness(1.2)
+    $b.BorderBrush = New-Vertical @('#F5FFFFFF', 0, '#70FFFFFF', 1)
+    $b.Background = $script:pillBg
+    $b.Padding = New-Object System.Windows.Thickness(7, 3, 13, 4)
+    $b.Margin = $(if ($detached) { New-Object System.Windows.Thickness(10, 6, 10, 12) } else { New-Object System.Windows.Thickness(0, 0, 0, 5) })
+    $b.HorizontalAlignment = 'Center'
+    $b.Cursor = [System.Windows.Input.Cursors]::Hand
+    $sh = New-Object System.Windows.Media.Effects.DropShadowEffect
+    $sh.BlurRadius = 9; $sh.ShadowDepth = 2.5; $sh.Direction = 270; $sh.Opacity = 0.35; $sh.Color = ConvertTo-Color '#FF002A4A'
+    $b.Effect = $sh
+    $g = New-Object System.Windows.Controls.Grid
+    $gl = New-Object System.Windows.Controls.Border
+    $gl.Height = 11; $gl.VerticalAlignment = 'Top'; $gl.IsHitTestVisible = $false
+    $gl.CornerRadius = New-Object System.Windows.CornerRadius(13, 13, 40, 40)
+    $gl.Margin = New-Object System.Windows.Thickness(-4, -2, -10, 0)
+    $gl.Background = New-Vertical @('#C8FFFFFF', 0, '#10FFFFFF', 1)
+    [void]$g.Children.Add($gl)
+    $sp = New-Object System.Windows.Controls.StackPanel; $sp.Orientation = 'Horizontal'
+    $chip = New-Object System.Windows.Controls.Border
+    $chip.CornerRadius = New-Object System.Windows.CornerRadius(9)
+    $chip.Padding = New-Object System.Windows.Thickness(6, 0, 6, 1); $chip.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+    $chip.BorderThickness = New-Object System.Windows.Thickness(1); $chip.BorderBrush = New-Brush '#C0FFFFFF'; $chip.Background = New-Brush '#45FFFFFF'
+    $chip.VerticalAlignment = 'Center'
+    $ct = New-Object System.Windows.Controls.TextBlock
+    $ct.Text = $(if ($pinned) { $glyphPin + ' ' } else { '' }) + "$($i + 1)/$($steps.Count)"
+    $ct.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI Symbol')
+    $ct.FontSize = 11; $ct.FontWeight = 'SemiBold'; $ct.Foreground = $script:themeText
+    $chip.Child = $ct
+    $tt = New-Object System.Windows.Controls.TextBlock
+    $tt.Text = $st.title; $tt.FontSize = 14; $tt.FontWeight = 'SemiBold'; $tt.Foreground = $script:themeText
+    $tt.MaxWidth = 460; $tt.TextTrimming = 'CharacterEllipsis'; $tt.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add($chip); [void]$sp.Children.Add($tt)
+    [void]$g.Children.Add($sp)
+    $b.Child = $g
+    $tip = $(if ($st.details) { $st.details + "`n`n" } else { '' }) + $(if ($pinned) { 'Pinned step. ' } else { 'Runs together with the big pill. ' }) +
+           'Click = done' + $dot + $(if ($detached) { 'Drag = move' } else { 'Drag out = detach' }) + $dot + 'Right-click = menu'
+    $b.ToolTip = $tip
+    $b.Tag = $i
+
+    $cm = New-Object System.Windows.Controls.ContextMenu
+    [void](Add-Mi $cm 'Done' { Complete-Step $this.Tag } $i)
+    if ($pinned) { [void](Add-Mi $cm 'Unpin' { Set-Pin $this.Tag $false } $i) }
+    if ($detached) { [void](Add-Mi $cm 'Dock back under the pill' { Set-Docked $this.Tag } $i) }
+    else { [void](Add-Mi $cm 'Detach' { Set-Detached $this.Tag $null } $i) }
+    Add-Sep $cm
+    [void](Add-Mi $cm 'Hide the small pills' { Switch-Extras })
+    $cm.Add_Opened({ Enter-Menu $this }); $cm.Add_Closed({ Exit-Menu $this })
+    $b.ContextMenu = $cm
+
+    if (-not $detached) {
+        # click = done; drag it away = detach it into its own window
+        $b.Add_MouseLeftButtonDown({
+            param($s, $e)
+            $e.Handled = $true
+            $p = [System.Windows.Forms.Cursor]::Position; $o = $e.GetPosition($s)
+            $script:miniDrag = @{ el = $s; x = $p.X; y = $p.Y; ox = $o.X; oy = $o.Y }
+            [void]$s.CaptureMouse()
+        })
+        $b.Add_MouseMove({
+            param($s, $e)
+            $d = $script:miniDrag; if (-not $d -or $d.el -ne $s) { return }
+            $p = [System.Windows.Forms.Cursor]::Position
+            if ([math]::Abs($p.X - $d.x) -gt 6 -or [math]::Abs($p.Y - $d.y) -gt 6) {
+                $script:miniDrag = $null; $s.ReleaseMouseCapture()
+                Set-Detached $s.Tag $d
+            }
+        })
+        $b.Add_MouseLeftButtonUp({
+            param($s, $e)
+            $d = $script:miniDrag; if (-not $d -or $d.el -ne $s) { return }
+            $script:miniDrag = $null; $s.ReleaseMouseCapture(); $e.Handled = $true
+            Complete-Step $s.Tag
+        })
+        $b.Add_LostMouseCapture({ param($s, $e) if ($script:miniDrag -and $script:miniDrag.el -eq $s) { $script:miniDrag = $null } })   # e.g. alt-tab mid-press
+    }
+    $b
+}
+function Format-Pos([double]$x, [double]$y) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0},{1:0}', $x, $y) }
+function Set-OnScreen($w, [double]$x, [double]$y) {
+    # keep a window's top-left inside the desktop (all monitors)
+    $vl = [System.Windows.SystemParameters]::VirtualScreenLeft; $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+    $vw = [System.Windows.SystemParameters]::VirtualScreenWidth; $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+    $w.Left = [math]::Min([math]::Max($x, $vl - 40), $vl + $vw - 80)
+    $w.Top  = [math]::Min([math]::Max($y, $vt), $vt + $vh - 40)
+}
+function New-DetachedWin([string]$key, [int]$i, [string]$pos) {
+    $w = New-Object System.Windows.Window
+    $w.WindowStyle = 'None'; $w.AllowsTransparency = $true; $w.Background = [System.Windows.Media.Brushes]::Transparent
+    $w.Topmost = $true; $w.ShowInTaskbar = $false; $w.ResizeMode = 'NoResize'; $w.SizeToContent = 'WidthAndHeight'
+    $w.ShowActivated = $false; $w.Title = 'Focus step'; $w.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+    $root = New-Object System.Windows.Controls.Grid
+    $root.LayoutTransform = $scaleTf
+    $w.Content = $root
+    $w.Tag = @{ key = $key; i = $i; root = $root }
+    $xy = @($pos -split ','); $x = 0.0; $y = 0.0
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture; $any = [System.Globalization.NumberStyles]::Float
+    if (-not ($xy.Count -eq 2 -and [double]::TryParse($xy[0], $any, $inv, [ref]$x) -and [double]::TryParse($xy[1], $any, $inv, [ref]$y))) {
+        # a bad saved spot (hand-edited file): put it beside the pill instead
+        $x = $pillWin.Left + $pillWin.ActualWidth + 6; $y = $pillWin.Top + 6 + 46 * [double]$script:settings.scale * $script:detWins.Count
+    }
+    Set-OnScreen $w $x $y
+    $w.Add_MouseLeftButtonDown({
+        param($s, $e)
+        $l = $s.Left; $t = $s.Top
+        $script:dragging = $true
+        try { $s.DragMove() } catch {} finally { $script:dragging = $false }
+        if ([math]::Abs($s.Left - $l) -gt 3 -or [math]::Abs($s.Top - $t) -gt 3) { Save-DetachedPos $s }
+        else { Complete-Step $s.Tag.i }
+    })
+    $w.Add_StateChanged({ param($s, $e) if ($s.WindowState -ne 'Normal') { $s.WindowState = 'Normal' } })
+    $w.Add_Closing({ param($s, $e) if (-not $script:quitting -and $script:detWins.ContainsKey($s.Tag.key)) { $e.Cancel = $true } })   # Alt+F4: only Dock back / Done remove it
+    $script:detWins[$key] = $w
+    $w
+}
+function Save-DetachedPos($w) {
+    $wf = Get-Active; if (-not $wf) { return }
+    $st = @($wf.steps)[$w.Tag.i]; if (-not $st) { return }
+    $st.pos = Format-Pos $w.Left $w.Top
+    Save-Data
+}
+function Close-DetachedWin([string]$key) {
+    $w = $script:detWins[$key]; $script:detWins.Remove($key)
+    if ($w) { Unregister-Top $w; $w.Close() }
+}
+function Clear-Detached { foreach ($k in @($script:detWins.Keys)) { Close-DetachedWin $k } }
+function Update-Extras {
+    $wf = Get-Active
+    $P_Extras.Children.Clear()
+    $want = @{}; $count = 0; $hide = $false
+    if (($wf -and -not $wf.done -and $pillWin.IsVisible) -or ($wf -and $Snapshot)) {
+        $v = Get-View $wf; $hide = [bool]$wf.hideExtras; $count = $v.extras.Count
+        foreach ($i in $v.extras) {
+            $st = @($wf.steps)[$i]
+            if ($st.pos) { $want["$($wf.id)|$i"] = $i }
+            elseif (-not $hide) { [void]$P_Extras.Children.Add((New-Mini $wf $i $false)) }
+        }
+    }
+    $P_Extras.Visibility = $(if ($P_Extras.Children.Count) { 'Visible' } else { 'Collapsed' })
+    $P_Extra.Visibility = $(if ($count) { 'Visible' } else { 'Collapsed' })
+    $P_ExtraText.Text = "+$count"
+    $P_Extra.Opacity = $(if ($hide) { 0.55 } else { 1.0 })
+    $P_Extra.ToolTip = $(if ($hide) { "Show the $count step(s) running alongside" } else { "Hide the $count step(s) running alongside" })
+    foreach ($k in @($script:detWins.Keys)) { if (-not $want.ContainsKey($k)) { Close-DetachedWin $k } }
+    foreach ($k in @($want.Keys)) {
+        $i = $want[$k]
+        $w = $script:detWins[$k]
+        if (-not $w) { $w = New-DetachedWin $k $i (@($wf.steps)[$i].pos) }
+        $w.Tag.root.Children.Clear()
+        [void]$w.Tag.root.Children.Add((New-Mini $wf $i $true))
+        if ($hide) { $w.Hide() } elseif (-not $w.IsVisible -and -not $Snapshot) { $w.Show(); Register-Top $w }
+    }
+}
+function Complete-Step([int]$i) {
+    $wf = Get-Active; if (-not $wf) { return }
+    if (@($wf.pinned) -contains $i) {
+        $wf.pinned = @(@($wf.pinned) | Where-Object { $_ -ne $i })
+        if ($i -ge [int]$wf.current) { $wf.ticked = @(@($wf.ticked) + $i) }
+    } else { $wf.ticked = @(@($wf.ticked) + $i) }
+    $wf.lastRun = (Get-Date).ToString('o')
+    Update-Pill -Pop
+}
+function Set-Pin([int]$i, [bool]$on) {
+    $wf = Get-Active; if (-not $wf) { return }
+    if ($on) {
+        $wf.pinned = @(@($wf.pinned) + $i); $wf.ticked = @(@($wf.ticked) | Where-Object { $_ -ne $i })
+        $wf.hideExtras = $false
+    } else { $wf.pinned = @(@($wf.pinned) | Where-Object { $_ -ne $i }) }
+    Update-Pill   # also switches the colour back from "done" green if a pin reopens a finished workflow
+}
+function Set-Detached([int]$i, $drag) {
+    # $drag: the mouse-down info when it was dragged out of the pill; $null = from the menu
+    $wf = Get-Active; if (-not $wf) { return }
+    $st = @($wf.steps)[$i]
+    $m = [System.Windows.PresentationSource]::FromVisual($pillWin).CompositionTarget.TransformFromDevice
+    $sc = [double]$script:settings.scale
+    if ($drag) {
+        $p = [System.Windows.Forms.Cursor]::Position
+        $x = $p.X * $m.M11 - (10 + $drag.ox) * $sc; $y = $p.Y * $m.M22 - (6 + $drag.oy) * $sc
+    } else {
+        $x = $pillWin.Left + $pillWin.ActualWidth + 6; $y = $pillWin.Top + 6 + 46 * $sc * $script:detWins.Count
+    }
+    $st.pos = Format-Pos $x $y
+    $wf.hideExtras = $false
+    Update-Extras
+    Save-Data
+    $w = $script:detWins["$($wf.id)|$i"]
+    if ($drag -and $w -and [System.Windows.Input.Mouse]::LeftButton -eq 'Pressed') {
+        $script:dragging = $true
+        try { $w.DragMove() } catch {} finally { $script:dragging = $false }
+        Save-DetachedPos $w
+    }
+}
+function Set-Docked([int]$i) {
+    $wf = Get-Active; if (-not $wf) { return }
+    @($wf.steps)[$i].pos = ''
+    Update-Extras; Save-Data
+}
+function Switch-Extras {
+    $wf = Get-Active; if (-not $wf) { return }
+    $wf.hideExtras = -not [bool]$wf.hideExtras
+    Update-Extras; Save-Data
 }
 
 # ---------- timers on the pill ----------
@@ -1147,6 +1562,7 @@ function Update-Pill([switch]$Pop) {
 # timer.elapsed (seconds) plus the live run since $script:runStart.
 $script:clock = $null; $script:runStart = $null; $script:clockOver = $null; $script:saveTicks = 0
 $glyphTimer = [string][char]0x231B; $glyphWatch = [string][char]0x23F1; $glyphPause = [string][char]0x23F8
+$glyphPin = [char]::ConvertFromUtf32(0x1F4CC)
 function Get-Elapsed($t) {
     $e = [double]$t.elapsed
     if ($script:clock -and $script:clock.id -eq $t.id -and $script:runStart) { $e += ((Get-Date) - $script:runStart).TotalSeconds }
@@ -1187,6 +1603,19 @@ function Set-ClockOver([bool]$over) {
 }
 function Update-Clock {
     $wf = Get-Active
+    if ($wf -and $wf.done) {
+        # finished: the chip shows the total time it took
+        $took = Get-RunSeconds $wf
+        $P_ClockInfo.Visibility = 'Collapsed'
+        if ($took -lt 1) { $P_Clock.Visibility = 'Collapsed'; return }
+        Set-ClockOver $false
+        $P_Clock.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null); $P_Clock.Opacity = 1.0
+        $P_ClockIcon.Text = $glyphWatch; $P_ClockText.Text = Format-Clock $took
+        $P_Clock.Cursor = [System.Windows.Input.Cursors]::Arrow; $P_Clock.ToolTip = 'Total time on this workflow'
+        $P_Clock.Visibility = 'Visible'
+        return
+    }
+    $P_Clock.Cursor = [System.Windows.Input.Cursors]::Hand; $P_Clock.ToolTip = 'Click to pause or resume'
     $t = Get-StepTimer $wf
     if (-not $t) { $P_Clock.Visibility = 'Collapsed'; $P_ClockInfo.Visibility = 'Collapsed'; return }
     $n = @($wf.steps).Count
@@ -1250,7 +1679,7 @@ $clockTick.Add_Tick({
         Save-Data
     }
 })
-$P_Clock.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Switch-ClockPause })
+$P_Clock.Add_MouseLeftButtonDown({ param($s, $e) $wf = Get-Active; if ($wf -and $wf.done) { return }; $e.Handled = $true; Switch-ClockPause })
 $script:moved = $false
 function Set-Center {
     $wa = [System.Windows.SystemParameters]::WorkArea
@@ -1261,31 +1690,62 @@ function Show-Pill {
     Set-Scale $script:settings.scale -NoSave
     Set-PillTheme
     Update-Pill
-    if (-not $pillWin.IsVisible) { $pillWin.Show() }
+    if (-not $pillWin.IsVisible) { $pillWin.Show(); Register-Top $pillWin }
+    Update-Extras   # detached small pills only appear once the big pill is up
     Set-Center
 }
 function Step-Forward {
+    # tick off the step on the big pill
     $wf = Get-Active; if (-not $wf) { return }
     if ($wf.done) { Show-Launcher; return }
-    $wf.current = [int]$wf.current + 1
+    $v = Get-View $wf
+    if ($v.main -lt 0) { if ($wf.hideExtras) { Switch-Extras }; return }   # only pinned steps left: they are ticked on their own pills
+    $wf.ticked = @(@($wf.ticked) + $v.main)
     $wf.lastRun = (Get-Date).ToString('o')
     Update-Pill -Pop
 }
 function Step-Back {
     $wf = Get-Active; if (-not $wf) { return }
-    if ([int]$wf.current -le 0 -and -not $wf.done) { return }   # already at step 1: no pop, no save
-    $wf.current = [int]$wf.current - 1
+    $v = Get-View $wf
+    $tk = @($v.ticked)
+    if (-not $v.done -and $v.main -ge 0) {
+        # inside a together-group: un-tick the one ticked most recently
+        $g = Get-Group $wf $v.cur
+        for ($k = $tk.Count - 1; $k -ge 0; $k--) {
+            if ($tk[$k] -ge $g[0] -and $tk[$k] -le $g[1]) {
+                $wf.ticked = @(for ($j = 0; $j -lt $tk.Count; $j++) { if ($j -ne $k) { $tk[$j] } })
+                Update-Pill -Pop; return
+            }
+        }
+        if ($v.cur -le 0) { return }   # already at step 1: no pop, no save
+    }
+    # go back to the previous step (or the whole previous group, all un-ticked)
+    $c = $v.cur
+    while ($c -gt 0) {
+        $g = Get-Group $wf ($c - 1); $c = $g[0]
+        $tk = @($tk | Where-Object { $_ -lt $g[0] -or $_ -gt $g[1] })
+        $open = @($g[0]..$g[1] | Where-Object { $v.pinned -notcontains $_ })
+        if ($open.Count) { break }
+    }
+    $wf.current = $c; $wf.ticked = $tk
     Update-Pill -Pop
 }
 function Restart-Active {
     $wf = Get-Active; if (-not $wf) { return }
-    Stop-Clock; Reset-Timers $wf
-    $wf.current = 0; $wf.lastRun = (Get-Date).ToString('o')
+    Stop-Clock; Stop-Run; Reset-Run $wf
+    $wf.lastRun = (Get-Date).ToString('o')
     Update-Pill -Pop
 }
 function Show-More([bool]$on) {
     $hideTimer.Stop()
     $v = if ($on) { 'Visible' } else { 'Hidden' }
+    if ($on) {
+        $wf = Get-Active
+        $took = $(if ($wf) { Get-RunSeconds $wf } else { 0 })
+        if ($wf -and -not $wf.done -and $took -ge 60) {
+            $P_RunInfo.Text = 'Time on this workflow so far: ' + (Format-Duration $took); $P_RunInfo.Visibility = 'Visible'
+        } else { $P_RunInfo.Visibility = 'Collapsed' }
+    }
     $P_More.Visibility = $v; $P_Grip.Visibility = $v
 }
 # small delay before hiding, so moving from the pill onto the card doesn't close it
@@ -1293,7 +1753,8 @@ $hideTimer = New-Object System.Windows.Threading.DispatcherTimer
 $hideTimer.Interval = [TimeSpan]::FromMilliseconds(250)
 $hideTimer.Add_Tick({ $hideTimer.Stop(); if (-not $pillWin.IsMouseOver -and -not $pillMenu.IsOpen) { Show-More $false } })
 
-$pillWin.Add_SizeChanged({ if (-not $script:moved) { Set-Center } })
+$script:dragging = $false
+$pillWin.Add_SizeChanged({ if (-not $script:moved -and -not $script:dragging) { Set-Center } })
 $pillWin.Add_MouseEnter({ Show-More $true })
 $pillWin.Add_MouseLeave({ if (-not $pillMenu.IsOpen) { $hideTimer.Stop(); $hideTimer.Start() } })
 # resize live while scrolling, but save once ~300 ms after the wheel stops
@@ -1307,10 +1768,23 @@ $pillWin.Add_MouseWheel({
 })
 $pillWin.Add_MouseLeftButtonDown({
     $l = $pillWin.Left; $t = $pillWin.Top
+    # no shine redraws and no re-centring while the window is being dragged
+    $script:dragging = $true; $shineTimer.Stop(); $shineTf.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null)
     try { $pillWin.DragMove() } catch {}
+    $script:dragging = $false; $shineTimer.Start()
     if ([math]::Abs($pillWin.Left - $l) -gt 3 -or [math]::Abs($pillWin.Top - $t) -gt 3) { $script:moved = $true }
     else { Step-Forward }
 })
+# middle-click = back one step; the mouse's side buttons work too (back / forward)
+$pillWin.Add_MouseDown({
+    param($s, $e)
+    switch ($e.ChangedButton) {
+        'Middle'   { $e.Handled = $true; Step-Back }
+        'XButton1' { $e.Handled = $true; Step-Back }
+        'XButton2' { $e.Handled = $true; Step-Forward }
+    }
+})
+$P_Extra.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Switch-Extras })
 $P_Grip.Add_DragDelta({ param($s, $e) Set-Scale ($script:settings.scale + ($e.HorizontalChange + $e.VerticalChange) / 300) -NoSave })
 $P_Grip.Add_DragCompleted({ Save-Settings })
 $P_More.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true })
@@ -1329,6 +1803,9 @@ function Add-Sep($parent) { [void]$parent.Items.Add((New-Object System.Windows.C
 [void](Add-Mi $pillMenu 'Back one step' { Step-Back })
 [void](Add-Mi $pillMenu 'Skip to next step' { Step-Forward })
 [void](Add-Mi $pillMenu 'Restart this workflow' { Restart-Active })
+$pinMenu = Add-Mi $pillMenu 'Pin a step alongside' $null
+[void]$pinMenu.Items.Add('(filled in when the menu opens)')
+$miExtras = Add-Mi $pillMenu 'Hide the small pills' { Switch-Extras }
 $timerMenu = Add-Mi $pillMenu 'Timer' $null
 $miPause = Add-Mi $timerMenu 'Pause' { Switch-ClockPause }
 $miPlus5 = Add-Mi $timerMenu 'Add 5 minutes' { Add-ClockMinutes 5 }
@@ -1337,6 +1814,8 @@ Add-Sep $pillMenu
 $colorMenu = Add-Mi $pillMenu 'Pill color' $null
 foreach ($nm in $Themes.Keys) { [void](Add-Mi $colorMenu $nm { Set-ThemeName $this.Tag } $nm) }
 [void](Add-Mi $colorMenu 'Custom color...' { Select-CustomColor } 'Custom')
+$textMenu = Add-Mi $pillMenu 'Text color' $null
+Add-TextColorItems $textMenu
 $sizeMenu = Add-Mi $pillMenu 'Size' $null
 [void](Add-Mi $sizeMenu 'Bigger' { Set-Scale ($script:settings.scale + 0.15) })
 [void](Add-Mi $sizeMenu 'Smaller' { Set-Scale ($script:settings.scale - 0.15) })
@@ -1348,7 +1827,23 @@ Add-Sep $pillMenu
 Add-Sep $pillMenu
 [void](Add-Mi $pillMenu 'Close Focus' { Exit-App })
 $pillMenu.Add_Opened({
+    Enter-Menu $pillMenu
     foreach ($mi in $colorMenu.Items) { $mi.IsChecked = ($mi.Tag -eq $script:settings.theme) }
+    Update-TextColorChecks $textMenu
+    # pin list: every step except the one on the big pill; ticked = pinned now (click again to unpin)
+    $wf = Get-Active
+    $pinMenu.Items.Clear()
+    if ($wf) {
+        $v = Get-View $wf; $steps = @($wf.steps)
+        for ($k = 0; $k -lt $steps.Count; $k++) {
+            $hdr = New-Object System.Windows.Controls.TextBlock; $hdr.Text = "$($k + 1).  $($steps[$k].title)"   # TextBlock: keeps underscores
+            $mi = Add-Mi $pinMenu $hdr { Set-Pin $this.Tag (-not $this.IsChecked) } $k
+            $mi.IsChecked = $v.pinned -contains $k
+            $mi.IsEnabled = ($k -ne $v.main)
+        }
+        $miExtras.Visibility = $(if ($v.extras.Count -and -not $wf.done) { 'Visible' } else { 'Collapsed' })
+        $miExtras.Header = $(if ($wf.hideExtras) { "Show the small pills (+$($v.extras.Count))" } else { 'Hide the small pills' })
+    }
     $t = Get-StepTimer (Get-Active)
     $timerMenu.Visibility = $(if ($t) { 'Visible' } else { 'Collapsed' })
     if ($t) {
@@ -1357,12 +1852,167 @@ $pillMenu.Add_Opened({
         $miPlus5.Visibility = $(if ($t.mode -eq 'timer') { 'Visible' } else { 'Collapsed' })
     }
 })
-$pillMenu.Add_Closed({ if (-not $pillWin.IsMouseOver) { Show-More $false } })
+$pillMenu.Add_Closed({ Exit-Menu $this; if (-not $pillWin.IsMouseOver) { Show-More $false } })
 $pillWin.ContextMenu = $pillMenu
+
+# ---------- staying on top ----------
+# Windows can drop an always-on-top window behind others (full-screen apps, alt-tab, Show desktop).
+# So whenever another window comes to the front, the pill (and any detached small pills) are put back on top.
+$script:topNative = $false; $script:topPaused = $false
+if (-not $Snapshot) {
+    try {
+        # Focus.exe already contains this class; only compile it when focus.ps1 runs on its own
+        if (-not ([System.Management.Automation.PSTypeName]'FocusTop').Type) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class FocusTop {
+    delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    static readonly List<IntPtr> wins = new List<IntPtr>();
+    static WinEventProc proc;   // kept in a field so it is never garbage-collected
+    static IntPtr hook = IntPtr.Zero;
+    public static bool Paused;
+    [DllImport("user32.dll", EntryPoint = "GetWindowLong")] static extern int GetWindowLong32(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLong")] static extern int SetWindowLong32(IntPtr h, int i, int v);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")] static extern IntPtr GetWindowLongPtr64(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")] static extern IntPtr SetWindowLongPtr64(IntPtr h, int i, IntPtr v);
+    // WS_EX_NOACTIVATE: clicking or dragging the window doesn't take focus from the app underneath (games, full-screen apps)
+    public static void NoActivate(IntPtr h) {
+        const int GWL_EXSTYLE = -20; const long WS_EX_NOACTIVATE = 0x08000000;
+        if (IntPtr.Size == 8) SetWindowLongPtr64(h, GWL_EXSTYLE, new IntPtr(GetWindowLongPtr64(h, GWL_EXSTYLE).ToInt64() | WS_EX_NOACTIVATE));
+        else SetWindowLong32(h, GWL_EXSTYLE, (int)(GetWindowLong32(h, GWL_EXSTYLE) | WS_EX_NOACTIVATE));
+    }
+    // Since the pill never takes focus, its menus can't see clicks outside them; focus.ps1 polls this instead.
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    public static bool ButtonDown() {
+        return (GetAsyncKeyState(1) & 0x8000) != 0 || (GetAsyncKeyState(2) & 0x8000) != 0 || (GetAsyncKeyState(4) & 0x8000) != 0;
+    }
+    // true if the mouse is over one of this app's menu popups (any window of ours except the pills and the launcher)
+    public static bool OverOwnPopup(IntPtr launcher) {
+        POINT p; if (!GetCursorPos(out p)) return false;
+        IntPtr h = GetAncestor(WindowFromPoint(p), 2);   // GA_ROOT
+        if (h == IntPtr.Zero || h == launcher || wins.Contains(h)) return false;
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        return pid == selfPid;
+    }
+    static readonly uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+    public static bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    // only the pill and the detached small pills are registered here, never the launcher
+    public static void Add(IntPtr h) { if (h != IntPtr.Zero && !wins.Contains(h)) { wins.Add(h); NoActivate(h); } }
+    public static void Remove(IntPtr h) { wins.Remove(h); }
+    public static void Start() {
+        if (hook != IntPtr.Zero) return;
+        proc = OnEvent;
+        hook = SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 0);   // EVENT_SYSTEM_FOREGROUND, out of context
+    }
+    public static void Stop() { if (hook != IntPtr.Zero) { UnhookWinEvent(hook); hook = IntPtr.Zero; } }
+    static void OnEvent(IntPtr hk, uint ev, IntPtr hwnd, int o, int c, uint t, uint tm) { if (wins.Contains(hwnd)) return; Raise(); }
+    public static void Raise() {
+        if (Paused) return;
+        foreach (IntPtr h in wins.ToArray())
+            if (IsWindowVisible(h))   // HWND_TOPMOST; NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
+                SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200);
+    }
+}
+'@
+        }
+        [FocusTop]::Start()
+        $script:topNative = $true
+    } catch {
+        Add-Content -Path $logFile -Value ("[{0}] keep-on-top helper unavailable, using the fallback: {1}" -f (Get-Date), $_)
+    }
+}
+function Get-Hwnd($w) { (New-Object System.Windows.Interop.WindowInteropHelper($w)).Handle }
+function Register-Top($w) { if ($script:topNative) { [FocusTop]::Add((Get-Hwnd $w)) } }
+function Unregister-Top($w) { if ($script:topNative) { [FocusTop]::Remove((Get-Hwnd $w)) } }
+function Set-TopPause([bool]$p) { $script:topPaused = $p; if ($script:topNative) { [FocusTop]::Paused = $p } }
+# The pill never takes focus (WS_EX_NOACTIVATE), so a game or full-screen app keeps it when you click the pill.
+# A side effect: a menu opened from it can't tell when you click somewhere else, because it never has focus.
+# So while a menu is open, a mouse press outside it or Esc closes it (checked every 25 ms).
+$script:topMenu = $script:topNative -and [bool]([FocusTop].GetMethod('OverOwnPopup'))   # an older Focus.exe lacks it
+$script:topEsc = $script:topNative -and [bool]([FocusTop].GetMethod('KeyDown'))
+$script:openMenu = $null; $script:menuWasDown = $false
+$menuWatch = New-Object System.Windows.Threading.DispatcherTimer
+$menuWatch.Interval = [TimeSpan]::FromMilliseconds(25)
+$menuWatch.Add_Tick({
+    $cm = $script:openMenu
+    if (-not $cm -or -not $cm.IsOpen) { $menuWatch.Stop(); return }
+    if ($script:topEsc -and [FocusTop]::KeyDown(0x1B)) { $cm.IsOpen = $false; return }
+    $down = [FocusTop]::ButtonDown()
+    # a new press that isn't on the menu (or one of its submenus) closes it, like a normal menu
+    if ($down -and -not $script:menuWasDown -and -not [FocusTop]::OverOwnPopup((Get-Hwnd $launcher))) { $cm.IsOpen = $false }
+    $script:menuWasDown = $down
+})
+function Enter-Menu($cm) {
+    Set-TopPause $true
+    $script:openMenu = $cm
+    if (-not $script:topMenu) { return }
+    $script:menuWasDown = [FocusTop]::ButtonDown()   # the right-click that opened it may still be held
+    $menuWatch.Start()
+}
+# Only the menu that is open now may end the watch: opening a second menu can close the first one
+# after the second has already opened, and that late Closed must not stop the watch for the new one.
+function Exit-Menu($cm) {
+    if ($script:openMenu -and -not [object]::ReferenceEquals($script:openMenu, $cm)) { return }
+    Set-TopPause $false; $script:openMenu = $null; $menuWatch.Stop()
+}
+function Invoke-KeepOnTop {
+    if ($script:topPaused -or $script:dragging) { return }
+    if ($pillWin.IsMouseOver) { return }   # it's clearly visible, and this keeps its tooltips in front
+    foreach ($w in @($script:detWins.Values)) { if ($w.IsVisible -and $w.IsMouseOver) { return } }   # same for detached small pills
+    if ($script:topNative) { [FocusTop]::Raise(); return }
+    foreach ($w in @($pillWin) + @($script:detWins.Values)) { if ($w.IsVisible) { $w.Topmost = $false; $w.Topmost = $true } }
+}
+$pillWin.Add_StateChanged({ if ($pillWin.WindowState -ne 'Normal') { $pillWin.WindowState = 'Normal' } })   # Win+M etc. can't hide it
+# every 2 s: back on top, back on screen, and keep the total-time count honest
+$script:lastGuard = Get-Date; $script:guardTicks = 0
+$guard = New-Object System.Windows.Threading.DispatcherTimer
+$guard.Interval = [TimeSpan]::FromSeconds(2)
+$guard.Add_Tick({
+    $now = Get-Date; $gap = ($now - $script:lastGuard).TotalSeconds; $script:lastGuard = $now
+    if ($gap -gt 60) {   # PC was asleep: don't count that, in the total or in a running step timer
+        if ($script:runFrom) { $script:runFrom = $script:runFrom.AddSeconds($gap - 2) }
+        if ($script:clock -and $script:runStart) { $script:runStart = $script:runStart.AddSeconds($gap - 2) }
+    }
+    if (-not $pillWin.IsVisible) { return }
+    Invoke-KeepOnTop
+    $vl = [System.Windows.SystemParameters]::VirtualScreenLeft; $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+    $vw = [System.Windows.SystemParameters]::VirtualScreenWidth; $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+    if (-not $script:dragging -and ($pillWin.Left + $pillWin.ActualWidth -lt $vl + 40 -or $pillWin.Left -gt $vl + $vw - 40 -or
+        $pillWin.Top -lt $vt - 20 -or $pillWin.Top -gt $vt + $vh - 30)) { $script:moved = $false; Set-Center }   # a monitor went away
+    if (-not $script:dragging) {
+        foreach ($w in @($script:detWins.Values)) {
+            if ($w.IsVisible -and ($w.Left -lt $vl - 40 -or $w.Left -gt $vl + $vw - 80 -or $w.Top -lt $vt -or $w.Top -gt $vt + $vh - 40)) {
+                Set-OnScreen $w $w.Left $w.Top; Save-DetachedPos $w
+            }
+        }
+    }
+    $script:guardTicks++
+    if ($script:guardTicks -ge 30 -and $script:runWf) {   # save the total time about once a minute
+        $script:guardTicks = 0
+        $script:runWf.runSeconds = Get-RunSeconds $script:runWf; $script:runFrom = Get-Date
+        Save-Data
+    }
+})
+$pillWin.Add_IsVisibleChanged({ if ($pillWin.IsVisible) { $script:lastGuard = Get-Date; $guard.Start() } else { $guard.Stop() } })
 
 # ---------- closing ----------
 $script:quitting = $false
-function Exit-App { $script:quitting = $true; $wheelSave.Stop(); Stop-Clock; Save-Data; Save-Settings; $app.Shutdown() }
+function Exit-App {
+    $script:quitting = $true; $wheelSave.Stop(); $guard.Stop()
+    if ($script:topNative) { [FocusTop]::Stop() }
+    Stop-Clock; Stop-Run; Save-Data; Save-Settings; $app.Shutdown()
+}
 $launcher.Add_Closing({
     param($s, $e)
     if ($script:quitting) { return }
