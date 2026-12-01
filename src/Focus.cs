@@ -34,6 +34,18 @@ static class Program
                     ps.Runspace = rs;
                     ps.AddScript(File.ReadAllText(script));
                     ps.Invoke();
+                    if (ps.HadErrors)
+                    {
+                        // non-terminating errors don't throw, so write them out too
+                        var sb = new System.Text.StringBuilder();
+                        foreach (ErrorRecord er in ps.Streams.Error)
+                        {
+                            sb.Append("[" + DateTime.Now + "] " + er);
+                            if (er.InvocationInfo != null) sb.Append(Environment.NewLine + er.InvocationInfo.PositionMessage);
+                            sb.Append(Environment.NewLine);
+                        }
+                        try { File.AppendAllText(Path.Combine(dir, "error.log"), sb.ToString()); } catch { }
+                    }
                 }
             }
         }

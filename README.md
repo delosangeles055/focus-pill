@@ -19,6 +19,12 @@ The look is a nod to the glassy, sky-and-bubbles "Frutiger Aero" style of mid-20
   - A table of steps with an optional details column.
   - Move steps up and down.
   - **Paste list** turns a pasted list into steps. Bullets and numbers are stripped, and `Step | details` splits into the two columns.
+- **Timers and stopwatches:** add a countdown timer or a stopwatch to the whole workflow, one step, or a group of steps. For example, a 50-minute timer on steps 1–4, 15 minutes on step 5, and a stopwatch on steps 6–8.
+  - **Adding one:** in the editor, select steps (Shift or Ctrl-click for a group), then click **+ Timer** or **+ Stopwatch**. You can also type ranges like `1-4`, `#1-#4`, `3` or `all`.
+  - **Running:** the clock starts when you reach its first step and keeps going across its group. It stops when you move past the group, and going back resumes it.
+  - **Pausing:** click the clock on the pill to pause or resume it. The right-click menu also has Reset and +5 minutes.
+  - **Running out:** a timer chimes, pulses red, then shows the overtime as `+m:ss`. It never skips your step for you.
+  - **Saving:** time is saved while running and when you close the app. Restarting a workflow resets its clocks.
 - **Resizable:**
   - mouse wheel over the pill
   - the corner grip
@@ -87,6 +93,11 @@ Check `snapshots\*.png` and make sure there's no `error.log` next to the script.
 - **Primary monitor only:** the pill centres itself on the primary monitor.
 - **No sync:** data is stored next to the app, so it isn't synced between PCs.
 - **Unsigned exe:** `Focus.exe` isn't signed. SmartScreen may warn the first time you run a build you downloaded.
+- **One clock per step:** each step can belong to only one timer or stopwatch, so ranges can't overlap.
+- **Ranges use step positions:** a range like `1-4` means positions in the list. If you reorder or delete steps, check the timers in the editor.
+- **CPU while animating:** Windows draws transparent windows on the CPU.
+  - **Pill:** about 0.5% of one core most of the time, and about 7% during the 6.7-second shine sweep every 20 seconds or the 8-second overtime pulse.
+  - **Launcher:** its floating bubbles cost about 30% of one core while it's open. They pause when it's minimized or hidden.
 - **Click-through glow:** fully transparent parts of the window, like the space around the pill, let clicks pass through. The soft glow and shadow areas don't.
 
 ## Credits

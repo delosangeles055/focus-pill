@@ -78,15 +78,64 @@ if (Test-Path $settingsFile) {
         foreach ($p in 'theme', 'custom', 'scale', 'activeId') { if ($s.PSObject.Properties[$p]) { $script:settings.$p = $s.$p } }
     } catch {}
 }
-function Save-Settings { $script:settings | ConvertTo-Json | Set-Content -Path $settingsFile -Encoding UTF8 }
+function Write-FileAtomic([string]$path, [string]$text) {
+    # write a temp file next to the target, then swap it in, so a crash mid-save never leaves a half-written file
+    if ($Snapshot) { return }   # -Snapshot is read-only
+    $tmp = $path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($path)) {
+        try { [System.IO.File]::Replace($tmp, $path, $null) }
+        catch { [System.IO.File]::Copy($tmp, $path, $true); [System.IO.File]::Delete($tmp) }
+    } else { [System.IO.File]::Move($tmp, $path) }
+}
+function Save-Settings { Write-FileAtomic $settingsFile ($script:settings | ConvertTo-Json) }
 
 $script:workflows = New-Object System.Collections.ArrayList
 function New-Step($title, $details) { [pscustomobject]@{ title = [string]$title; details = [string]$details } }
 function New-Workflow($name, $steps) {
     [pscustomobject]@{ id = [guid]::NewGuid().ToString(); name = [string]$name; steps = @($steps)
-                       created = (Get-Date).ToString('o'); lastRun = $null; current = 0; done = $false }
+                       created = (Get-Date).ToString('o'); lastRun = $null; current = 0; done = $false; timers = @() }
 }
-function Save-Data { ConvertTo-Json -InputObject @($script:workflows) -Depth 6 | Set-Content -Path $dataFile -Encoding UTF8 }
+# A timer covers a range of steps ("all", "3", "1-4"). mode = 'timer' (countdown) or 'stopwatch'.
+function New-Timer($steps, $mode, $minutes, $id) {
+    if (-not $id) { $id = [guid]::NewGuid().ToString() }
+    $m = if ($mode -eq 'stopwatch') { 'stopwatch' } else { 'timer' }
+    [pscustomobject]@{ id = [string]$id; steps = [string]$steps; mode = $m; minutes = [double]$minutes
+                       elapsed = 0.0; paused = $false; alerted = $false }
+}
+function Get-Range([string]$spec, [int]$n) {
+    # "all" / "" -> whole workflow, "3" -> step 3, "1-4" / "#1-#4" / "1 to 4" -> steps 1..4.  Returns @(from, to) or $null.
+    $s = (($spec -replace '[#\s]', '') -replace '[\u2013\u2014]', '-' -replace '(?i)to', '-').ToLower()
+    if (-not $s -or $s -eq 'all') { return @(1, $n) }
+    if ($s -match '^(\d+)$') { $a = [int]$matches[1]; $b = $a }
+    elseif ($s -match '^(\d+)-(\d+)$') { $a = [int]$matches[1]; $b = [int]$matches[2]; if ($a -gt $b) { $a, $b = $b, $a } }
+    else { return $null }
+    @($a, $b)
+}
+function Format-Range([string]$spec, [int]$n) {
+    $r = Get-Range $spec $n
+    if (-not $r) { return $spec }
+    $a = [math]::Max(1, $r[0]); $b = [math]::Min($n, $r[1])
+    if ($a -le 1 -and $b -ge $n) { 'the whole workflow' } elseif ($a -eq $b) { "step $a" } else { "steps $a-$b" }
+}
+function Get-StepTimer($wf) {
+    # the timer whose range holds the current step (or $null)
+    if (-not $wf -or $wf.done) { return $null }
+    $n = @($wf.steps).Count; $cur = [int]$wf.current + 1
+    foreach ($t in @($wf.timers)) {
+        if (-not $t) { continue }
+        $r = Get-Range $t.steps $n
+        if ($r -and $cur -ge $r[0] -and $cur -le $r[1]) { return $t }
+    }
+    $null
+}
+function Reset-Timers($wf) { foreach ($t in @($wf.timers)) { if ($t) { $t.elapsed = 0.0; $t.paused = $false; $t.alerted = $false } } }
+function Format-Clock([double]$sec) {
+    $s = [int][math]::Floor([math]::Max(0, $sec))
+    $h = [math]::Floor($s / 3600); $m = [math]::Floor(($s % 3600) / 60); $x = $s % 60
+    if ($h -gt 0) { '{0}:{1:00}:{2:00}' -f $h, $m, $x } else { '{0}:{1:00}' -f $m, $x }
+}
+function Save-Data { Write-FileAtomic $dataFile (ConvertTo-Json -InputObject @($script:workflows) -Depth 6) }
 function Read-Data {
     $script:workflows.Clear()
     if (Test-Path $dataFile) {
@@ -95,6 +144,15 @@ function Read-Data {
             (ConvertFrom-Json $raw) | ForEach-Object {
                 $wf = $_
                 $wf.steps = @(@($wf.steps) | Where-Object { $_ } | ForEach-Object { New-Step $_.title $_.details })
+                $tl = @()
+                if ($wf.PSObject.Properties['timers']) {
+                    $tl = @(@($wf.timers) | Where-Object { $_ } | ForEach-Object {
+                        $t = New-Timer $_.steps $_.mode $_.minutes $_.id
+                        $t.elapsed = [double]$_.elapsed; $t.paused = [bool]$_.paused; $t.alerted = [bool]$_.alerted
+                        $t
+                    })
+                    $wf.timers = $tl
+                } else { $wf | Add-Member -NotePropertyName timers -NotePropertyValue $tl }
                 [void]$script:workflows.Add($wf)
             }
         }
@@ -366,6 +424,7 @@ $launcherXaml = @'
               <RowDefinition Height="*"/>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <TextBlock Text="Workflow name" Foreground="#FF0B3A5C" FontSize="13" FontWeight="SemiBold" Margin="2,0,0,5"/>
             <TextBox Name="NameBox" Grid.Row="1" Style="{StaticResource Field}"/>
@@ -375,15 +434,25 @@ $launcherXaml = @'
                 <Button Name="PasteBtn" Style="{StaticResource Glass}" Content="Paste list" ToolTip="One step per line. Use  Step | details  to add details."/>
                 <Button Name="UpBtn" Style="{StaticResource Glass}" Content="&#x25B2;" Margin="6,0,0,0" ToolTip="Move selected step up"/>
                 <Button Name="DownBtn" Style="{StaticResource Glass}" Content="&#x25BC;" Margin="6,0,0,0" ToolTip="Move selected step down"/>
-                <Button Name="RemoveBtn" Style="{StaticResource GlassDanger}" Content="Remove" Margin="6,0,0,0" ToolTip="Remove selected step"/>
+                <Button Name="RemoveBtn" Style="{StaticResource GlassDanger}" Content="Remove" Margin="6,0,0,0" ToolTip="Remove selected steps"/>
               </StackPanel>
             </DockPanel>
             <Border Grid.Row="3" CornerRadius="12" Padding="4" Background="#A6FFFFFF" BorderBrush="#D0FFFFFF" BorderThickness="1">
               <DataGrid Name="StepsGrid" AutoGenerateColumns="False" CanUserAddRows="True" CanUserDeleteRows="True"
                         CanUserSortColumns="False" CanUserReorderColumns="False" CanUserResizeRows="False"
-                        HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3338A0E0"
+                        GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3338A0E0"
                         Background="Transparent" RowBackground="#E6FFFFFF" AlternatingRowBackground="#D9EEF8FF"
-                        BorderThickness="0" FontSize="13" SelectionMode="Single" Foreground="#FF0B3A5C">
+                        BorderThickness="0" FontSize="13" SelectionMode="Extended" Foreground="#FF0B3A5C"
+                        HeadersVisibility="All" RowHeaderWidth="30">
+                <DataGrid.RowHeaderStyle>
+                  <Style TargetType="DataGridRowHeader">
+                    <Setter Property="Background" Value="#00FFFFFF"/>
+                    <Setter Property="Foreground" Value="#FF5A7A94"/>
+                    <Setter Property="FontSize" Value="12"/>
+                    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                    <Setter Property="BorderThickness" Value="0"/>
+                  </Style>
+                </DataGrid.RowHeaderStyle>
                 <DataGrid.ColumnHeaderStyle>
                   <Style TargetType="DataGridColumnHeader">
                     <Setter Property="Background" Value="#00FFFFFF"/>
@@ -413,7 +482,25 @@ $launcherXaml = @'
             </Border>
             <TextBlock Grid.Row="4" Foreground="#FF1E4A2A" FontSize="12" TextWrapping="Wrap" Margin="2,8,0,0"
                        Text="Type each step in the empty row at the bottom (double-click a cell to edit). Details are optional - they show in small text when you hover the pill."/>
-            <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Border Grid.Row="5" CornerRadius="12" Padding="10,8,10,8" Margin="0,10,0,0" Background="#A6FFFFFF" BorderBrush="#D0FFFFFF" BorderThickness="1">
+              <StackPanel>
+                <DockPanel LastChildFill="False">
+                  <TextBlock DockPanel.Dock="Left" Text="Timers &amp; stopwatches" Foreground="#FF0B3A5C" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Name="AddTimerBtn" Style="{StaticResource Glass}" Content="+ Timer"
+                            ToolTip="Count down over the selected steps (or the whole workflow if none are selected)"/>
+                    <Button Name="AddWatchBtn" Style="{StaticResource Glass}" Content="+ Stopwatch" Margin="6,0,0,0"
+                            ToolTip="Count up over the selected steps (or the whole workflow if none are selected)"/>
+                  </StackPanel>
+                </DockPanel>
+                <TextBlock Name="TimersEmpty" Foreground="#FF2E5A7C" FontSize="11.5" TextWrapping="Wrap" Margin="2,6,0,0"
+                           Text="None yet. Select steps above (Shift or Ctrl-click for a group), then add a timer or stopwatch. Steps can be typed too: 1-4, 3, or all."/>
+                <ScrollViewer MaxHeight="112" VerticalScrollBarVisibility="Auto">
+                  <StackPanel Name="TimerRows"/>
+                </ScrollViewer>
+              </StackPanel>
+            </Border>
+            <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
               <Button Name="CancelBtn" Style="{StaticResource Glass}" Content="Cancel"/>
               <Button Name="SaveBtn" Style="{StaticResource Glass}" Content="Save" Margin="8,0,0,0"/>
               <Button Name="SaveStartBtn" Style="{StaticResource AeroGreen}" Content="Save &amp; start" FontSize="14" Padding="20,7" Margin="8,0,0,0"/>
@@ -428,7 +515,7 @@ $launcherXaml = @'
 $launcher = [Windows.Markup.XamlReader]::Parse($launcherXaml)
 foreach ($n in 'TitleBar','MinBtn','CloseBtn','Heading','SubHeading','HomeView','EditView','NewBtn','List','Empty',
                'Swatches','CustomBtn','NameBox','PasteBtn','UpBtn','DownBtn','RemoveBtn','StepsGrid','CancelBtn',
-               'SaveBtn','SaveStartBtn','Bubbles','Inner') {
+               'SaveBtn','SaveStartBtn','Bubbles','Inner','AddTimerBtn','AddWatchBtn','TimersEmpty','TimerRows') {
     Set-Variable -Name ('L_' + $n) -Value $launcher.FindName($n) -Scope Script
 }
 
@@ -438,7 +525,10 @@ $L_Inner.Add_SizeChanged({
         (New-Object System.Windows.Rect(0, 0, $L_Inner.ActualWidth, $L_Inner.ActualHeight)), 19, 19)
 })
 
-# floating bubbles
+# floating bubbles: one controllable storyboard, capped at 24 fps, paused while the launcher is hidden or minimized
+$bubbleSb = New-Object System.Windows.Media.Animation.Storyboard
+[System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($bubbleSb, 24)
+$script:bubblesStarted = $false
 $rand = New-Object System.Random 7
 for ($k = 0; $k -lt 12; $k++) {
     $d = $rand.Next(22, 120)
@@ -456,9 +546,20 @@ for ($k = 0; $k -lt 12; $k++) {
     $a.AutoReverse = $true
     $a.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
     $ease = New-Object System.Windows.Media.Animation.SineEase; $ease.EasingMode = 'EaseInOut'; $a.EasingFunction = $ease
-    $e.BeginAnimation([System.Windows.Controls.Canvas]::TopProperty, $a)
+    [System.Windows.Media.Animation.Storyboard]::SetTarget($a, $e)
+    [System.Windows.Media.Animation.Storyboard]::SetTargetProperty($a, (New-Object System.Windows.PropertyPath([System.Windows.Controls.Canvas]::TopProperty)))
+    $bubbleSb.Children.Add($a)
     [void]$L_Bubbles.Children.Add($e)
 }
+function Update-Bubbles {
+    $run = $launcher.IsVisible -and $launcher.WindowState -ne 'Minimized'
+    if ($run) {
+        if (-not $script:bubblesStarted) { $bubbleSb.Begin($L_Bubbles, $true); $script:bubblesStarted = $true }
+        else { $bubbleSb.Resume($L_Bubbles) }
+    } elseif ($script:bubblesStarted) { $bubbleSb.Pause($L_Bubbles) }
+}
+$launcher.Add_IsVisibleChanged({ Update-Bubbles })
+$launcher.Add_StateChanged({ Update-Bubbles })
 
 # steps table
 $stepsTable = New-Object System.Data.DataTable
@@ -466,6 +567,76 @@ $stepsTable = New-Object System.Data.DataTable
 [void]$stepsTable.Columns.Add('Details', [string])
 $L_StepsGrid.ItemsSource = $stepsTable.DefaultView
 $script:editingId = $null
+
+# step numbers in the row headers (so timer ranges like 1-4 are easy to read)
+function Update-RowNumbers {
+    $gen = $L_StepsGrid.ItemContainerGenerator
+    for ($k = 0; $k -lt $L_StepsGrid.Items.Count; $k++) {
+        $row = $gen.ContainerFromIndex($k)
+        if ($row) { $row.Header = $(if ($L_StepsGrid.Items[$k] -is [System.Data.DataRowView]) { [string]($k + 1) } else { '' }) }
+    }
+}
+$L_StepsGrid.Add_LoadingRow({
+    param($s, $e)
+    $k = $e.Row.GetIndex()
+    $e.Row.Header = $(if ($e.Row.Item -is [System.Data.DataRowView]) { [string]($k + 1) } else { '' })
+})
+$stepsTable.Add_RowDeleted({ [void]$L_StepsGrid.Dispatcher.BeginInvoke([action]{ Update-RowNumbers }, 'Background') })
+$L_StepsGrid.Add_InitializingNewItem({ [void]$L_StepsGrid.Dispatcher.BeginInvoke([action]{ Update-RowNumbers }, 'Background') })
+
+# ---------- timer rows in the editor ----------
+$script:timerRows = New-Object System.Collections.ArrayList
+function Update-TimersEmpty { $L_TimersEmpty.Visibility = $(if ($script:timerRows.Count) { 'Collapsed' } else { 'Visible' }) }
+function Add-TimerRow($spec, [string]$mode, $minutes, $id) {
+    $row = @{ id = $id }
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = 'Horizontal'; $sp.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+
+    $lbl = New-Tb 'Steps' 12.5 '#FF0B3A5C'; $lbl.VerticalAlignment = 'Center'; $lbl.Margin = New-Object System.Windows.Thickness(2, 0, 6, 0)
+    $rng = New-Object System.Windows.Controls.TextBox
+    $rng.Text = [string]$spec; $rng.Width = 70; $rng.FontSize = 13; $rng.Padding = New-Object System.Windows.Thickness(5, 3, 5, 3)
+    $rng.ToolTip = 'Which steps: 1-4, 3, or all'
+
+    $cb = New-Object System.Windows.Controls.ComboBox
+    [void]$cb.Items.Add('Timer'); [void]$cb.Items.Add('Stopwatch')
+    $cb.SelectedIndex = $(if ($mode -eq 'stopwatch') { 1 } else { 0 })
+    $cb.Width = 104; $cb.FontSize = 13; $cb.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0); $cb.VerticalContentAlignment = 'Center'
+
+    $mins = New-Object System.Windows.Controls.TextBox
+    $mins.Text = $(if ($minutes) { [string]$minutes } else { '25' }); $mins.Width = 52; $mins.FontSize = 13
+    $mins.Padding = New-Object System.Windows.Thickness(5, 3, 5, 3); $mins.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+    $mins.HorizontalContentAlignment = 'Right'; $mins.ToolTip = 'Minutes to count down from'
+    $minLbl = New-Tb 'min' 12.5 '#FF0B3A5C'; $minLbl.VerticalAlignment = 'Center'; $minLbl.Margin = New-Object System.Windows.Thickness(5, 0, 0, 0)
+
+    $rm = New-Object System.Windows.Controls.Button
+    $rm.Content = 'Remove'; $rm.Style = $launcher.FindResource('GlassDanger'); $rm.Margin = New-Object System.Windows.Thickness(12, 0, 0, 0)
+
+    foreach ($c in $lbl, $rng, $cb, $mins, $minLbl, $rm) { [void]$sp.Children.Add($c) }
+    $row.panel = $sp; $row.range = $rng; $row.mode = $cb; $row.mins = $mins; $row.minLbl = $minLbl
+    $cb.Tag = $row; $rm.Tag = $row
+    $cb.Add_SelectionChanged({
+        $r = $this.Tag; $v = $(if ($this.SelectedIndex -eq 1) { 'Collapsed' } else { 'Visible' })
+        $r.mins.Visibility = $v; $r.minLbl.Visibility = $v
+    })
+    $rm.Add_Click({ $r = $this.Tag; $L_TimerRows.Children.Remove($r.panel); $script:timerRows.Remove($r); Update-TimersEmpty })
+    if ($mode -eq 'stopwatch') { $mins.Visibility = 'Collapsed'; $minLbl.Visibility = 'Collapsed' }
+
+    [void]$script:timerRows.Add($row)
+    [void]$L_TimerRows.Children.Add($sp)
+    Update-TimersEmpty
+    $row
+}
+function Get-SelectedRange {
+    # selected step rows -> "3" or "1-4" (first to last selected); nothing selected -> "all"
+    $idx = @(foreach ($it in $L_StepsGrid.SelectedItems) { if ($it -is [System.Data.DataRowView]) { $L_StepsGrid.Items.IndexOf($it) + 1 } }) | Sort-Object
+    if (-not $idx.Count) { return 'all' }
+    if ($idx[0] -eq $idx[-1]) { "$($idx[0])" } else { "$($idx[0])-$($idx[-1])" }
+}
+function Add-TimerFromSelection([string]$mode) {
+    [void]$L_StepsGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
+    $r = Add-TimerRow (Get-SelectedRange) $mode 25 $null
+    if ($mode -ne 'stopwatch') { [void]$r.mins.Focus(); $r.mins.SelectAll() }
+}
 
 function New-Tb([string]$text, [double]$size, [string]$color, [string]$weight = 'Normal') {
     $t = New-Object System.Windows.Controls.TextBlock
@@ -526,6 +697,8 @@ function Update-List {
         if ($finished) { $status = "Finished $check" + $dot + "$n steps" + $dot + (Format-When $wf.lastRun) }
         elseif ($wf.lastRun) { $status = "Step $($i + 1) of $n" + $dot + 'last worked on ' + (Format-When $wf.lastRun) }
         else { $status = "$n steps" + $dot + 'not started yet' }
+        $tc = @($wf.timers | Where-Object { $_ }).Count
+        if ($tc) { $status += $dot + $(if ($tc -eq 1) { '1 timer' } else { "$tc timers" }) }
         $st = New-Tb $status 12 '#FF2E5A7C'; $st.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
         [void]$left.Children.Add($st)
         if (-not $finished -and $wf.lastRun -and $i -lt $n) {
@@ -592,18 +765,59 @@ function Show-Launcher {
 function Show-Editor($id) {
     $script:editingId = $id
     $stepsTable.Rows.Clear()
+    $script:timerRows.Clear(); $L_TimerRows.Children.Clear()
     if ($id) {
         $wf = Find-Workflow $id
         $L_NameBox.Text = $wf.name
         foreach ($s in @($wf.steps)) { $r = $stepsTable.NewRow(); $r['Step'] = $s.title; $r['Details'] = $s.details; $stepsTable.Rows.Add($r) }
+        foreach ($t in @($wf.timers)) { if ($t) { [void](Add-TimerRow $t.steps $t.mode $t.minutes $t.id) } }
         $L_Heading.Text = 'Edit workflow'
     } else {
         $L_NameBox.Text = ''
         $L_Heading.Text = 'New workflow'
     }
     $L_SubHeading.Text = 'Name it, list the steps in order, then start. You will only see one step at a time.'
+    Update-TimersEmpty
     $L_HomeView.Visibility = 'Collapsed'; $L_EditView.Visibility = 'Visible'
     [void]$L_NameBox.Focus()
+}
+function Read-TimerRows([int]$n, $oldTimers) {
+    # editor rows -> timer objects; shows a message and returns $null if something doesn't add up
+    $list = @()
+    foreach ($row in $script:timerRows) {
+        $spec = $row.range.Text.Trim()
+        $r = Get-Range $spec $n
+        if (-not $r -or $r[0] -lt 1 -or $r[1] -gt $n) {
+            [void][System.Windows.MessageBox]::Show("Timer steps `"$spec`" don't fit this workflow. Use a step number from 1 to $n, a range like 1-$n, or all.", 'Focus')
+            return $null
+        }
+        $mode = if ($row.mode.SelectedIndex -eq 1) { 'stopwatch' } else { 'timer' }
+        $min = 0.0
+        if ($mode -eq 'timer') {
+            # "12.5" works everywhere; "12,5" works too on comma-decimal systems
+            $txtMin = $row.mins.Text.Trim(); $fl = [System.Globalization.NumberStyles]::Float
+            $ok = [double]::TryParse($txtMin, $fl, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$min)
+            if (-not $ok) { $ok = [double]::TryParse($txtMin, $fl, [System.Globalization.CultureInfo]::CurrentCulture, [ref]$min) }
+            if (-not $ok -or [double]::IsNaN($min) -or [double]::IsInfinity($min) -or $min -le 0) {
+                [void][System.Windows.MessageBox]::Show("How many minutes for the timer on $(Format-Range $spec $n)? Type a number like 15 or 50.", 'Focus')
+                return $null
+            }
+        }
+        $norm = if ($r[0] -le 1 -and $r[1] -ge $n -and ($spec -eq '' -or $spec -match '(?i)^all$')) { 'all' } elseif ($r[0] -eq $r[1]) { "$($r[0])" } else { "$($r[0])-$($r[1])" }
+        $t = New-Timer $norm $mode $min $row.id
+        foreach ($o in @($oldTimers)) {   # keep time already counted when editing an existing timer
+            if ($o -and $row.id -and $o.id -eq $row.id) { $t.elapsed = Get-Elapsed $o; $t.paused = [bool]$o.paused; $t.alerted = [bool]$o.alerted -and $mode -eq 'timer' -and $min * 60 -le $t.elapsed }
+        }
+        $list += , @{ t = $t; a = $r[0]; b = $r[1] }
+    }
+    $sorted = @($list | Sort-Object { $_.a })
+    for ($k = 1; $k -lt $sorted.Count; $k++) {
+        if ($sorted[$k].a -le $sorted[$k - 1].b) {
+            [void][System.Windows.MessageBox]::Show("Two timers both cover step $($sorted[$k].a). Each step can only be in one timer or stopwatch.", 'Focus')
+            return $null
+        }
+    }
+    , @($sorted | ForEach-Object { $_.t })
 }
 function Save-Editor([switch]$Start) {
     [void]$L_StepsGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
@@ -616,15 +830,20 @@ function Save-Editor([switch]$Start) {
         [void][System.Windows.MessageBox]::Show('Add at least one step first.', 'Focus')
         return
     }
+    $old = if ($script:editingId) { @((Find-Workflow $script:editingId).timers) } else { @() }
+    $timers = Read-TimerRows $steps.Count $old
+    if ($null -eq $timers) { return }
     $name = $L_NameBox.Text.Trim()
     if (-not $name) { $name = 'Workflow ' + (Get-Date).ToString('MMM d, h:mm tt') }
     if ($script:editingId) {
         $wf = Find-Workflow $script:editingId
-        $wf.name = $name; $wf.steps = $steps
+        if ($script:settings.activeId -eq $wf.id) { Stop-Clock }
+        $wf.name = $name; $wf.steps = $steps; $wf.timers = @($timers)
         if ([int]$wf.current -gt $steps.Count) { $wf.current = $steps.Count }
         $wf.done = ([int]$wf.current -ge $steps.Count)
     } else {
         $wf = New-Workflow $name $steps
+        $wf.timers = @($timers)
         [void]$script:workflows.Add($wf)
     }
     Save-Data
@@ -643,13 +862,18 @@ function Move-StepRow([int]$delta) {
     foreach ($c in 'Step', 'Details') { $tmp = $a[$c]; $a[$c] = $b[$c]; $b[$c] = $tmp }
     $L_StepsGrid.SelectedIndex = $j
 }
+function Remove-SelectedSteps {
+    [void]$L_StepsGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
+    $rows = @(foreach ($it in $L_StepsGrid.SelectedItems) { if ($it -is [System.Data.DataRowView]) { $it.Row } })
+    foreach ($r in $rows) { $r.Delete() }
+}
 function Add-PastedSteps {
     $txt = [System.Windows.Clipboard]::GetText()
     if (-not $txt) { [void][System.Windows.MessageBox]::Show('Copy a list of steps first (one per line).', 'Focus'); return }
     foreach ($line in ($txt -split "`r?`n")) {
         $l = $line.Trim()
         if (-not $l) { continue }
-        $l = $l -replace '^\s*(?:[-*•]|\d+[.)])\s+', ''
+        $l = $l -replace '^\s*(?:[-*\u2022]|\d+[.)])\s+', ''
         $parts = $l -split '\s*\|\s*', 2
         $r = $stepsTable.NewRow(); $r['Step'] = $parts[0]; $r['Details'] = $(if ($parts.Count -gt 1) { $parts[1] } else { '' })
         $stepsTable.Rows.Add($r)
@@ -658,6 +882,7 @@ function Add-PastedSteps {
 function Copy-Workflow($id) {
     $wf = Find-Workflow $id
     $copy = New-Workflow ($wf.name + ' (copy)') (@($wf.steps) | ForEach-Object { New-Step $_.title $_.details })
+    $copy.timers = @(@($wf.timers) | Where-Object { $_ } | ForEach-Object { New-Timer $_.steps $_.mode $_.minutes $null })
     [void]$script:workflows.Add($copy)
     Save-Data; Update-List
 }
@@ -666,13 +891,14 @@ function Remove-Workflow($id) {
     $ans = [System.Windows.MessageBox]::Show("Delete `"$($wf.name)`"? This can't be undone.", 'Focus', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     for ($k = 0; $k -lt $script:workflows.Count; $k++) { if ($script:workflows[$k].id -eq $id) { $script:workflows.RemoveAt($k); break } }
-    if ($script:settings.activeId -eq $id) { $script:settings.activeId = $null; Save-Settings; $pillWin.Hide() }
+    if ($script:settings.activeId -eq $id) { Stop-Clock; $script:settings.activeId = $null; Save-Settings; $pillWin.Hide(); $clockTick.Stop() }
     Save-Data; Update-List
 }
 function Start-Workflow($id) {
     $wf = Find-Workflow $id
     if (-not $wf) { return }
-    if ($wf.done -or [int]$wf.current -ge @($wf.steps).Count) { $wf.current = 0; $wf.done = $false }
+    Stop-Clock
+    if ($wf.done -or [int]$wf.current -ge @($wf.steps).Count) { $wf.current = 0; $wf.done = $false; Reset-Timers $wf }
     $wf.lastRun = (Get-Date).ToString('o')
     $script:settings.activeId = $id
     Save-Settings; Save-Data
@@ -701,10 +927,9 @@ $L_CustomBtn.Add_Click({ Select-CustomColor })
 $L_PasteBtn.Add_Click({ Add-PastedSteps })
 $L_UpBtn.Add_Click({ Move-StepRow -1 })
 $L_DownBtn.Add_Click({ Move-StepRow 1 })
-$L_RemoveBtn.Add_Click({
-    $it = $L_StepsGrid.SelectedItem
-    if ($it -is [System.Data.DataRowView]) { $it.Row.Delete() }
-})
+$L_RemoveBtn.Add_Click({ Remove-SelectedSteps })
+$L_AddTimerBtn.Add_Click({ Add-TimerFromSelection 'timer' })
+$L_AddWatchBtn.Add_Click({ Add-TimerFromSelection 'stopwatch' })
 $L_CancelBtn.Add_Click({ Show-Home })
 $L_SaveBtn.Add_Click({ Save-Editor })
 $L_SaveStartBtn.Add_Click({ Save-Editor -Start })
@@ -743,7 +968,7 @@ $pillXaml = @'
             </RadialGradientBrush>
           </Ellipse.Fill>
         </Ellipse>
-        <!-- slow shine: a soft light band sweeps across every ~9s, then rests -->
+        <!-- slow shine: a soft light band sweeps across, then rests (driven by $shineTimer in code) -->
         <Rectangle Name="Shine" RadiusX="20" RadiusY="20" IsHitTestVisible="False">
           <Rectangle.Fill>
             <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.35">
@@ -759,20 +984,6 @@ $pillXaml = @'
               <GradientStop Color="#00FFFFFF" Offset="0.72"/>
             </LinearGradientBrush>
           </Rectangle.Fill>
-          <Rectangle.Triggers>
-            <EventTrigger RoutedEvent="FrameworkElement.Loaded">
-              <BeginStoryboard>
-                <Storyboard RepeatBehavior="Forever">
-                  <DoubleAnimationUsingKeyFrames
-                      Storyboard.TargetProperty="(Shape.Fill).(Brush.RelativeTransform).(TranslateTransform.X)">
-                    <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="-1"/>
-                    <SplineDoubleKeyFrame KeyTime="0:0:6.7" Value="1" KeySpline="0.45,0,0.55,1"/>
-                    <DiscreteDoubleKeyFrame KeyTime="0:0:20" Value="1"/>
-                  </DoubleAnimationUsingKeyFrames>
-                </Storyboard>
-              </BeginStoryboard>
-            </EventTrigger>
-          </Rectangle.Triggers>
         </Rectangle>
         <StackPanel Margin="9,7,22,9">
           <StackPanel Name="Row" Orientation="Horizontal" HorizontalAlignment="Left">
@@ -782,6 +993,13 @@ $pillXaml = @'
             </Border>
             <TextBlock Name="Title" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"
                        MaxWidth="760" TextTrimming="CharacterEllipsis"/>
+            <Border Name="Clock" Visibility="Collapsed" CornerRadius="11" Padding="7,1,9,2" Margin="12,0,0,0" VerticalAlignment="Center"
+                    BorderThickness="1" BorderBrush="#C0FFFFFF" Background="#45FFFFFF" Cursor="Hand" ToolTip="Click to pause or resume">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Name="ClockIcon" FontFamily="Segoe UI Symbol" FontSize="12" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                <TextBlock Name="ClockText" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Border>
           </StackPanel>
           <Border Height="4" CornerRadius="2" Background="#40FFFFFF" Margin="2,7,2,0">
             <Grid Name="Prog">
@@ -820,6 +1038,7 @@ $pillXaml = @'
       <StackPanel>
         <TextBlock Name="Details" FontSize="13" TextWrapping="Wrap" Foreground="#FF0B3A5C"/>
         <TextBlock Name="Next" FontSize="12" Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#FF1A6FB0" FontWeight="SemiBold"/>
+        <TextBlock Name="ClockInfo" FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#FF8A5300" Visibility="Collapsed"/>
         <TextBlock Name="Hint" FontSize="10.5" Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#FF5A7A94"
                    Text="Click = done   &#183;   Drag = move   &#183;   Scroll = resize   &#183;   Right-click = menu"/>
       </StackPanel>
@@ -828,9 +1047,29 @@ $pillXaml = @'
 </Window>
 '@
 $pillWin = [Windows.Markup.XamlReader]::Parse($pillXaml)
-foreach ($n in 'Root','Pill','Row','Count','Title','Prog','More','Details','Next','Hint','Grip') {
+foreach ($n in 'Root','Pill','Row','Count','Title','Prog','More','Details','Next','Hint','Grip','Clock','ClockIcon','ClockText','ClockInfo','Shine') {
     Set-Variable -Name ('P_' + $n) -Value $pillWin.FindName($n) -Scope Script
 }
+
+# shine: a one-shot 6.7 s sweep every 20 s. Between sweeps nothing animates, so WPF stops
+# redrawing the transparent pill window during the rest. Stopped while the pill is hidden.
+$shineTf = $P_Shine.Fill.RelativeTransform
+function Start-Shine {
+    $a = New-Object System.Windows.Media.Animation.DoubleAnimationUsingKeyFrames
+    [void]$a.KeyFrames.Add((New-Object System.Windows.Media.Animation.DiscreteDoubleKeyFrame(-1.0, [System.Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::Zero))))
+    $spline = New-Object System.Windows.Media.Animation.KeySpline(0.45, 0, 0.55, 1)
+    [void]$a.KeyFrames.Add((New-Object System.Windows.Media.Animation.SplineDoubleKeyFrame(1.0, [System.Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromSeconds(6.7)), $spline)))
+    $a.FillBehavior = 'Stop'   # snaps back to X=-1 (off the pill) when done
+    [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 30)
+    $shineTf.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $a)
+}
+$shineTimer = New-Object System.Windows.Threading.DispatcherTimer
+$shineTimer.Interval = [TimeSpan]::FromSeconds(20)
+$shineTimer.Add_Tick({ Start-Shine })
+$pillWin.Add_IsVisibleChanged({
+    if ($pillWin.IsVisible) { Start-Shine; $shineTimer.Start() }
+    else { $shineTimer.Stop(); $shineTf.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null) }
+})
 $iconFile = Join-Path $dir 'focus.ico'
 if (Test-Path $iconFile) {
     $ico = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$iconFile)
@@ -856,7 +1095,9 @@ function Set-PillTheme {
     $th = Get-Theme $name
     $P_Pill.Background = New-Vertical @($th.Top, 0, (Join-Color $th.Top $th.Bottom 0.6), 0.5, $th.Bottom, 1)
     $tb = New-Object System.Windows.Media.SolidColorBrush($th.Text)
-    foreach ($el in $P_Title, $P_Count) { $el.Foreground = $tb }
+    foreach ($el in $P_Title, $P_Count, $P_ClockIcon, $P_ClockText) { $el.Foreground = $tb }
+    $script:themeText = $tb
+    $script:clockOver = $null   # re-apply clock colours on next tick
     $P_Grip.Foreground = $tb
     $P_More.BorderBrush = New-Vertical @($th.Top, 0, $th.Bottom, 1)
     $titleShadow.Color = if ($th.Dark) { [System.Windows.Media.Colors]::White } else { ConvertTo-Color '#FF002A4A' }
@@ -896,9 +1137,120 @@ function Update-Pill([switch]$Pop) {
     $P_Prog.ColumnDefinitions[0].Width = New-Object System.Windows.GridLength($i, 'Star')
     $P_Prog.ColumnDefinitions[1].Width = New-Object System.Windows.GridLength(($n - $i), 'Star')
     if ($wasDone -ne $wf.done) { Set-PillTheme }
+    Sync-Clock
     Save-Data
     if ($Pop) { Start-Pop }
 }
+
+# ---------- timers on the pill ----------
+# One clock runs at a time: the timer whose steps hold the current step. Time is kept in
+# timer.elapsed (seconds) plus the live run since $script:runStart.
+$script:clock = $null; $script:runStart = $null; $script:clockOver = $null; $script:saveTicks = 0
+$glyphTimer = [string][char]0x231B; $glyphWatch = [string][char]0x23F1; $glyphPause = [string][char]0x23F8
+function Get-Elapsed($t) {
+    $e = [double]$t.elapsed
+    if ($script:clock -and $script:clock.id -eq $t.id -and $script:runStart) { $e += ((Get-Date) - $script:runStart).TotalSeconds }
+    $e
+}
+function Stop-Clock {
+    if ($script:clock) { $script:clock.elapsed = Get-Elapsed $script:clock }
+    $script:clock = $null; $script:runStart = $null
+}
+function Sync-Clock {
+    # start/stop the clock to match the current step
+    $wf = Get-Active
+    $t = Get-StepTimer $wf
+    if ($script:clock -and (-not $t -or $t.id -ne $script:clock.id -or $t.paused)) { Stop-Clock }
+    if ($t -and -not $t.paused -and -not $script:clock) { $script:clock = $t; $script:runStart = Get-Date }
+    if ($t -and -not $t.paused) { $clockTick.Start() } else { $clockTick.Stop() }   # nothing changes while paused
+    Update-Clock
+}
+function Set-ClockOver([bool]$over) {
+    if ($script:clockOver -eq $over) { return }
+    $script:clockOver = $over
+    if ($over) {
+        $P_Clock.Background = New-Vertical @('#FFFF8A80', 0, '#FFD8322A', 1)
+        $P_Clock.BorderBrush = New-Brush '#F0FFFFFF'
+        $P_ClockText.Foreground = New-Brush '#FFFFFFFF'; $P_ClockIcon.Foreground = New-Brush '#FFFFFFFF'
+        $a = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, 0.45, (New-Object System.Windows.Duration([TimeSpan]::FromMilliseconds(700))))
+        # pulse 6 times (~8 s) then stay solid red - a never-ending pulse costs real CPU on a transparent window
+        $a.AutoReverse = $true; $a.RepeatBehavior = New-Object System.Windows.Media.Animation.RepeatBehavior(6.0)
+        $a.FillBehavior = 'Stop'
+        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 30)
+        $P_Clock.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $a)
+    } else {
+        $P_Clock.Background = New-Brush '#45FFFFFF'
+        $P_Clock.BorderBrush = New-Brush '#C0FFFFFF'
+        $P_ClockText.Foreground = $script:themeText; $P_ClockIcon.Foreground = $script:themeText
+        $P_Clock.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    }
+}
+function Update-Clock {
+    $wf = Get-Active
+    $t = Get-StepTimer $wf
+    if (-not $t) { $P_Clock.Visibility = 'Collapsed'; $P_ClockInfo.Visibility = 'Collapsed'; return }
+    $n = @($wf.steps).Count
+    $e = Get-Elapsed $t
+    $where = Format-Range $t.steps $n
+    if ($t.mode -eq 'stopwatch') {
+        $txt = Format-Clock $e
+        $over = $false
+        $info = "Stopwatch for $where" + $dot + (Format-Clock $e) + ' so far'
+    } else {
+        $left = [double]$t.minutes * 60 - $e
+        $over = $left -lt 0
+        $txt = if ($over) { '+' + (Format-Clock (-$left)) } else { Format-Clock ([math]::Ceiling($left)) }
+        $info = "Timer for $where" + $dot + ('{0:0.#} min' -f [double]$t.minutes) + $dot +
+                $(if ($over) { (Format-Clock (-$left)) + ' over' } else { (Format-Clock ([math]::Ceiling($left))) + ' left' })
+        if ($over -and -not $t.alerted -and $script:clock) {
+            $t.alerted = $true
+            [System.Media.SystemSounds]::Exclamation.Play()
+            Start-Pop
+            Save-Data
+        }
+    }
+    if ($t.paused) { $info += $dot + 'paused - click the clock to resume' } else { $info += $dot + 'click the clock to pause' }
+    $P_ClockIcon.Text = if ($t.paused) { $glyphPause } elseif ($t.mode -eq 'stopwatch') { $glyphWatch } else { $glyphTimer }
+    $P_ClockText.Text = $txt
+    Set-ClockOver $over
+    # base opacity: dimmed while paused (also in overtime, cancelling any pulse); a running pulse animates over this
+    if ($t.paused -and $over) { $P_Clock.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null) }
+    $P_Clock.Opacity = $(if ($t.paused) { 0.6 } else { 1.0 })
+    $P_Clock.Visibility = 'Visible'
+    $P_ClockInfo.Text = $info; $P_ClockInfo.Visibility = 'Visible'
+}
+function Switch-ClockPause {
+    $t = Get-StepTimer (Get-Active); if (-not $t) { return }
+    if ($t.paused) { $t.paused = $false } else { Stop-Clock; $t.paused = $true }
+    Sync-Clock; Save-Data
+}
+function Reset-Clock {
+    $t = Get-StepTimer (Get-Active); if (-not $t) { return }
+    Stop-Clock; $t.elapsed = 0.0; $t.alerted = $false
+    Sync-Clock; Save-Data
+}
+function Add-ClockMinutes([double]$m) {
+    $t = Get-StepTimer (Get-Active); if (-not $t -or $t.mode -ne 'timer') { return }
+    $t.minutes = [double]$t.minutes + $m
+    if ([double]$t.minutes * 60 -gt (Get-Elapsed $t)) { $t.alerted = $false }
+    Update-Clock; Save-Data
+}
+$clockTick = New-Object System.Windows.Threading.DispatcherTimer
+$clockTick.Interval = [TimeSpan]::FromSeconds(1)
+$clockTick.Add_Tick({
+    Update-Clock
+    # wake again just after the next whole second, so the display never skips or lags a second
+    $next = 1.0
+    if ($script:clock) { $e = Get-Elapsed $script:clock; $next = 1.0 - ($e - [math]::Floor($e)) + 0.03 }
+    $clockTick.Interval = [TimeSpan]::FromSeconds($next)
+    $script:saveTicks++
+    if ($script:saveTicks -ge 30 -and $script:clock) {   # checkpoint every 30 s so a crash loses little
+        $script:saveTicks = 0
+        $script:clock.elapsed = Get-Elapsed $script:clock; $script:runStart = Get-Date
+        Save-Data
+    }
+})
+$P_Clock.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Switch-ClockPause })
 $script:moved = $false
 function Set-Center {
     $wa = [System.Windows.SystemParameters]::WorkArea
@@ -921,11 +1273,13 @@ function Step-Forward {
 }
 function Step-Back {
     $wf = Get-Active; if (-not $wf) { return }
+    if ([int]$wf.current -le 0 -and -not $wf.done) { return }   # already at step 1: no pop, no save
     $wf.current = [int]$wf.current - 1
     Update-Pill -Pop
 }
 function Restart-Active {
     $wf = Get-Active; if (-not $wf) { return }
+    Stop-Clock; Reset-Timers $wf
     $wf.current = 0; $wf.lastRun = (Get-Date).ToString('o')
     Update-Pill -Pop
 }
@@ -942,7 +1296,15 @@ $hideTimer.Add_Tick({ $hideTimer.Stop(); if (-not $pillWin.IsMouseOver -and -not
 $pillWin.Add_SizeChanged({ if (-not $script:moved) { Set-Center } })
 $pillWin.Add_MouseEnter({ Show-More $true })
 $pillWin.Add_MouseLeave({ if (-not $pillMenu.IsOpen) { $hideTimer.Stop(); $hideTimer.Start() } })
-$pillWin.Add_MouseWheel({ param($s, $e) Set-Scale ($script:settings.scale + [math]::Sign($e.Delta) * 0.1) })
+# resize live while scrolling, but save once ~300 ms after the wheel stops
+$wheelSave = New-Object System.Windows.Threading.DispatcherTimer
+$wheelSave.Interval = [TimeSpan]::FromMilliseconds(300)
+$wheelSave.Add_Tick({ $wheelSave.Stop(); Save-Settings })
+$pillWin.Add_MouseWheel({
+    param($s, $e)
+    Set-Scale ($script:settings.scale + [math]::Sign($e.Delta) * 0.1) -NoSave
+    $wheelSave.Stop(); $wheelSave.Start()
+})
 $pillWin.Add_MouseLeftButtonDown({
     $l = $pillWin.Left; $t = $pillWin.Top
     try { $pillWin.DragMove() } catch {}
@@ -967,6 +1329,10 @@ function Add-Sep($parent) { [void]$parent.Items.Add((New-Object System.Windows.C
 [void](Add-Mi $pillMenu 'Back one step' { Step-Back })
 [void](Add-Mi $pillMenu 'Skip to next step' { Step-Forward })
 [void](Add-Mi $pillMenu 'Restart this workflow' { Restart-Active })
+$timerMenu = Add-Mi $pillMenu 'Timer' $null
+$miPause = Add-Mi $timerMenu 'Pause' { Switch-ClockPause }
+$miPlus5 = Add-Mi $timerMenu 'Add 5 minutes' { Add-ClockMinutes 5 }
+[void](Add-Mi $timerMenu 'Reset this timer' { Reset-Clock })
 Add-Sep $pillMenu
 $colorMenu = Add-Mi $pillMenu 'Pill color' $null
 foreach ($nm in $Themes.Keys) { [void](Add-Mi $colorMenu $nm { Set-ThemeName $this.Tag } $nm) }
@@ -981,13 +1347,22 @@ Add-Sep $pillMenu
 [void](Add-Mi $pillMenu 'All workflows...' { Show-Launcher })
 Add-Sep $pillMenu
 [void](Add-Mi $pillMenu 'Close Focus' { Exit-App })
-$pillMenu.Add_Opened({ foreach ($mi in $colorMenu.Items) { $mi.IsChecked = ($mi.Tag -eq $script:settings.theme) } })
+$pillMenu.Add_Opened({
+    foreach ($mi in $colorMenu.Items) { $mi.IsChecked = ($mi.Tag -eq $script:settings.theme) }
+    $t = Get-StepTimer (Get-Active)
+    $timerMenu.Visibility = $(if ($t) { 'Visible' } else { 'Collapsed' })
+    if ($t) {
+        $timerMenu.Header = $(if ($t.mode -eq 'stopwatch') { 'Stopwatch' } else { 'Timer' })
+        $miPause.Header = $(if ($t.paused) { 'Resume' } else { 'Pause' })
+        $miPlus5.Visibility = $(if ($t.mode -eq 'timer') { 'Visible' } else { 'Collapsed' })
+    }
+})
 $pillMenu.Add_Closed({ if (-not $pillWin.IsMouseOver) { Show-More $false } })
 $pillWin.ContextMenu = $pillMenu
 
 # ---------- closing ----------
 $script:quitting = $false
-function Exit-App { $script:quitting = $true; Save-Data; Save-Settings; $app.Shutdown() }
+function Exit-App { $script:quitting = $true; $wheelSave.Stop(); Stop-Clock; Save-Data; Save-Settings; $app.Shutdown() }
 $launcher.Add_Closing({
     param($s, $e)
     if ($script:quitting) { return }

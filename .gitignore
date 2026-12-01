@@ -21,3 +21,6 @@ state.txt
 # OS junk
 Thumbs.db
 desktop.ini
+
+# Snapshot test output (focus.ps1 -Snapshot .\snapshots)
+snapshots/
