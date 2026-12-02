@@ -1251,9 +1251,11 @@ function Set-Scale([double]$v, [switch]$NoSave) {
     $scaleTf.ScaleX = $v; $scaleTf.ScaleY = $v
     if (-not $NoSave) { Save-Settings }
 }
+$script:pillShowsDone = $false
 function Set-PillTheme {
     $wf = Get-Active
-    $name = if ($wf -and $wf.done) { 'Leaf' } else { $script:settings.theme }
+    $script:pillShowsDone = [bool]($wf -and $wf.done)   # Update-Pill compares against this
+    $name = if ($script:pillShowsDone) { 'Leaf' } else { $script:settings.theme }
     $th = Get-Theme $name
     $script:pillBg = New-Vertical @($th.Top, 0, (Join-Color $th.Top $th.Bottom 0.6), 0.5, $th.Bottom, 1)
     $P_Pill.Background = $script:pillBg
@@ -1314,7 +1316,8 @@ function Update-Pill([switch]$Pop) {
     }
     $P_Prog.ColumnDefinitions[0].Width = New-Object System.Windows.GridLength($v.doneCount, 'Star')
     $P_Prog.ColumnDefinitions[1].Width = New-Object System.Windows.GridLength(($n - $v.doneCount), 'Star')
-    if ($wasDone -ne $wf.done) { Set-PillTheme }
+    # compare with what the pill shows, not with $wasDone: Restart clears done before calling this
+    if ($script:pillShowsDone -ne [bool]$wf.done) { Set-PillTheme }
     Update-Extras
     Sync-Clock
     Save-Data
